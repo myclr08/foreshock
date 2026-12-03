@@ -8,9 +8,11 @@ import {
   loadProjectGraph,
   parseProjectText,
   parseSolutionText,
+  pathKey,
   projectFiles,
   referenceClosure,
   testProjects,
+  toPosix,
   walkFiles,
 } from '../../src/incremental/msbuild';
 import { tempDir, writeFile } from './helpers';
@@ -101,12 +103,14 @@ describe('project file parsing', () => {
   });
 
   it('converts MSBuild globs', () => {
-    const re = globToRegExp('/w/a/**/*.cs');
-    expect(re.test('/w/a/x.cs')).toBe(true);
-    expect(re.test('/w/a/b/c/x.cs')).toBe(true);
-    expect(re.test('/w/a/x.csx')).toBe(false);
-    expect(re.test('/w/b/x.cs')).toBe(false);
-    expect(globToRegExp('/w/?.cs').test('/w/a.cs')).toBe(true);
+    // Patterns and files are absolute paths of this platform (drive letters and `\` on Windows).
+    const abs = (p: string): string => toPosix(path.resolve(p));
+    const re = globToRegExp(path.resolve('/w/a/**/*.cs'));
+    expect(re.test(abs('/w/a/x.cs'))).toBe(true);
+    expect(re.test(abs('/w/a/b/c/x.cs'))).toBe(true);
+    expect(re.test(abs('/w/a/x.csx'))).toBe(false);
+    expect(re.test(abs('/w/b/x.cs'))).toBe(false);
+    expect(globToRegExp(path.resolve('/w/?.cs')).test(abs('/w/a.cs'))).toBe(true);
   });
 });
 
@@ -142,18 +146,18 @@ describe('project graph and files', () => {
     const closure = referenceClosure(graph, path.join(dir, 'tests/T1/T1.csproj'));
     expect(closure.projects.map((n) => path.basename(n.info.file)).sort()).toEqual(['Core.csproj', 'Lib.csproj', 'T1.csproj']);
     expect(closure.missing).toEqual([]);
-    const lib = graph.nodes.get(path.join(dir, 'src/Lib/Lib.csproj'));
+    const lib = graph.nodes.get(pathKey(path.join(dir, 'src/Lib/Lib.csproj')));
     expect(lib?.implicitInputs).toContain(path.join(dir, 'Directory.Build.props'));
   });
 
   it('lists inputs (minus bin/obj/TestResults) and compiled sources (minus Compile Remove)', async () => {
     const graph = await loadProjectGraph(path.join(dir, 'App.sln'));
-    const t1 = graph.nodes.get(path.join(dir, 'tests/T1/T1.csproj'));
+    const t1 = graph.nodes.get(pathKey(path.join(dir, 'tests/T1/T1.csproj')));
     const files = await projectFiles(t1!);
     const rel = (f: string): string => path.relative(dir, f).split(path.sep).join('/');
     expect(files.inputs.map(rel)).toEqual(['tests/Shared/Shared.cs', 'tests/T1/Excluded.cs', 'tests/T1/T1.csproj', 'tests/T1/Tests.cs', 'tests/T1/data/case.json']);
     expect(files.compiledSources.map(rel)).toEqual(['tests/T1/Tests.cs']);
-    const lib = await projectFiles(graph.nodes.get(path.join(dir, 'src/Lib/Lib.csproj'))!);
+    const lib = await projectFiles(graph.nodes.get(pathKey(path.join(dir, 'src/Lib/Lib.csproj')))!);
     expect(lib.inputs.map(rel)).toEqual(['src/Lib/Calc.cs', 'src/Lib/Lib.csproj']);
   });
 
