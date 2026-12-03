@@ -79,13 +79,19 @@ function server2026(overrides: Parameters<typeof recordedServer>[1] = {}): FakeS
   return recordedServer('26.2', { '/api/server/version': { status: 200, headers: {}, body: '2026.1.3.120000' }, ...overrides });
 }
 
+/** PATH without directories that hold a java executable, so Java detection does not depend on the machine (CI runners ship Java). */
+function pathWithoutJava(): string {
+  const exe = process.platform === 'win32' ? 'java.exe' : 'java';
+  return (process.env.PATH ?? '').split(path.delimiter).filter((d) => d && !fs.existsSync(path.join(d, exe))).join(path.delimiter);
+}
+
 async function analyze(kind: 'smells' | 'gate', server: FakeServer, procs: FakeProcesses, over: Partial<RunInput> = {}, signal = new AbortController().signal) {
   const logger = new MemoryLogger();
   const steps: StepId[] = [];
   const client = new SonarClient({ serverUrl: 'https://sonar.example.com', token: TOKEN, transport: server.transport, logger });
   const run = runAnalysis(
     { kind, solution, projectKey: 'foreshock-sample', token: TOKEN, settings: settings(), ...over },
-    { client, runProcess: procs.run, logger, onStep: (s) => steps.push(s), env: { PATH: process.env.PATH } },
+    { client, runProcess: procs.run, logger, onStep: (s) => steps.push(s), env: { PATH: pathWithoutJava() } },
     signal,
   );
   return { run, logger, steps };
