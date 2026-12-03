@@ -1,0 +1,8 @@
+{
+  "edition": "community",
+  "version": "26.2.0.119303",
+  "productionDatabase": false,
+  "instanceUsesDefaultAdminCredentials": null,
+  "standalone": true,
+  "documentationUrl": "https://docs.sonarsource.com/sonarqube-community-build"
+}

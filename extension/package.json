@@ -1,0 +1,367 @@
+{
+  "name": "foreshock",
+  "displayName": "Foreshock",
+  "description": "%extension.description%",
+  "version": "0.1.0",
+  "publisher": "foreshock-dev",
+  "license": "MIT",
+  "preview": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/myclr08/foreshock.git",
+    "directory": "extension"
+  },
+  "bugs": {
+    "url": "https://github.com/myclr08/foreshock/issues"
+  },
+  "homepage": "https://github.com/myclr08/foreshock#readme",
+  "engines": {
+    "vscode": "^1.85.0",
+    "node": ">=18"
+  },
+  "categories": [
+    "Linters",
+    "Testing"
+  ],
+  "keywords": [
+    "dotnet",
+    "csharp",
+    "sonarqube",
+    "code smells",
+    "quality gate",
+    "coverage",
+    "pull request"
+  ],
+  "main": "./dist/extension.js",
+  "l10n": "./l10n",
+  "activationEvents": [
+    "workspaceContains:**/*.sln",
+    "workspaceContains:**/*.slnx",
+    "workspaceContains:**/*.csproj"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "%untrustedWorkspaces.description%"
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "%virtualWorkspaces.description%"
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "foreshock.connect",
+        "title": "%command.connect%",
+        "category": "Foreshock",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "foreshock.disconnect",
+        "title": "%command.disconnect%",
+        "category": "Foreshock"
+      },
+      {
+        "command": "foreshock.analyzeChanges",
+        "title": "%command.analyzeChanges%",
+        "category": "Foreshock",
+        "icon": "$(search)"
+      },
+      {
+        "command": "foreshock.runTestsAndCheckGate",
+        "title": "%command.runTestsAndCheckGate%",
+        "category": "Foreshock",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "foreshock.cancel",
+        "title": "%command.cancel%",
+        "category": "Foreshock",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "foreshock.selectProject",
+        "title": "%command.selectProject%",
+        "category": "Foreshock"
+      },
+      {
+        "command": "foreshock.selectSolution",
+        "title": "%command.selectSolution%",
+        "category": "Foreshock"
+      },
+      {
+        "command": "foreshock.openInSonarQube",
+        "title": "%command.openInSonarQube%",
+        "category": "Foreshock",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "foreshock.installScanner",
+        "title": "%command.installScanner%",
+        "category": "Foreshock"
+      },
+      {
+        "command": "foreshock.showOutput",
+        "title": "%command.showOutput%",
+        "category": "Foreshock",
+        "icon": "$(output)"
+      },
+      {
+        "command": "foreshock.copyDiagnosticLog",
+        "title": "%command.copyDiagnosticLog%",
+        "category": "Foreshock",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "foreshock.openIssue",
+        "title": "%command.openIssue%",
+        "category": "Foreshock"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "foreshock",
+          "title": "Foreshock",
+          "icon": "media/foreshock.svg"
+        }
+      ]
+    },
+    "views": {
+      "foreshock": [
+        {
+          "id": "foreshock.results",
+          "name": "%view.results%"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "foreshock.results",
+        "contents": "%welcome.notConnected%",
+        "when": "!foreshock.connected"
+      },
+      {
+        "view": "foreshock.results",
+        "contents": "%welcome.connected%",
+        "when": "foreshock.connected && !foreshock.hasResult"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "foreshock.analyzeChanges",
+          "when": "view == foreshock.results && !foreshock.running",
+          "group": "navigation@1"
+        },
+        {
+          "command": "foreshock.runTestsAndCheckGate",
+          "when": "view == foreshock.results && !foreshock.running",
+          "group": "navigation@2"
+        },
+        {
+          "command": "foreshock.cancel",
+          "when": "view == foreshock.results && foreshock.running",
+          "group": "navigation@3"
+        },
+        {
+          "command": "foreshock.openInSonarQube",
+          "when": "view == foreshock.results && foreshock.hasResult",
+          "group": "navigation@4"
+        },
+        {
+          "command": "foreshock.connect",
+          "when": "view == foreshock.results",
+          "group": "settings@1"
+        },
+        {
+          "command": "foreshock.selectProject",
+          "when": "view == foreshock.results",
+          "group": "settings@2"
+        },
+        {
+          "command": "foreshock.selectSolution",
+          "when": "view == foreshock.results",
+          "group": "settings@3"
+        },
+        {
+          "command": "foreshock.disconnect",
+          "when": "view == foreshock.results && foreshock.connected",
+          "group": "settings@4"
+        },
+        {
+          "command": "foreshock.showOutput",
+          "when": "view == foreshock.results",
+          "group": "settings@5"
+        },
+        {
+          "command": "foreshock.copyDiagnosticLog",
+          "when": "view == foreshock.results",
+          "group": "settings@6"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "foreshock.openIssue",
+          "when": "false"
+        },
+        {
+          "command": "foreshock.cancel",
+          "when": "foreshock.running"
+        },
+        {
+          "command": "foreshock.disconnect",
+          "when": "foreshock.connected"
+        },
+        {
+          "command": "foreshock.openInSonarQube",
+          "when": "foreshock.hasResult"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Foreshock",
+      "properties": {
+        "foreshock.serverUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "%config.serverUrl%"
+        },
+        "foreshock.projectKey": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "%config.projectKey%"
+        },
+        "foreshock.baseBranch": {
+          "type": "string",
+          "default": "master",
+          "scope": "resource",
+          "markdownDescription": "%config.baseBranch%"
+        },
+        "foreshock.pullRequestKey": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "%config.pullRequestKey%"
+        },
+        "foreshock.solution": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "%config.solution%"
+        },
+        "foreshock.dotnetPath": {
+          "type": "string",
+          "default": "dotnet",
+          "scope": "machine-overridable",
+          "markdownDescription": "%config.dotnetPath%"
+        },
+        "foreshock.scannerPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "%config.scannerPath%"
+        },
+        "foreshock.coverageTool": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "coverlet",
+            "dotnet-coverage",
+            "none"
+          ],
+          "markdownEnumDescriptions": [
+            "%config.coverageTool.auto%",
+            "%config.coverageTool.coverlet%",
+            "%config.coverageTool.dotnetCoverage%",
+            "%config.coverageTool.none%"
+          ],
+          "default": "auto",
+          "scope": "resource",
+          "markdownDescription": "%config.coverageTool%"
+        },
+        "foreshock.testArguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "markdownDescription": "%config.testArguments%"
+        },
+        "foreshock.buildArguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "markdownDescription": "%config.buildArguments%"
+        },
+        "foreshock.scannerProperties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "scope": "resource",
+          "markdownDescription": "%config.scannerProperties%"
+        },
+        "foreshock.tokenTransport": {
+          "type": "string",
+          "enum": [
+            "environment",
+            "argument"
+          ],
+          "markdownEnumDescriptions": [
+            "%config.tokenTransport.environment%",
+            "%config.tokenTransport.argument%"
+          ],
+          "default": "environment",
+          "scope": "machine-overridable",
+          "markdownDescription": "%config.tokenTransport%"
+        },
+        "foreshock.analysisTimeoutSeconds": {
+          "type": "integer",
+          "default": 600,
+          "minimum": 10,
+          "scope": "resource",
+          "markdownDescription": "%config.analysisTimeoutSeconds%"
+        },
+        "foreshock.keepScannerFiles": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "markdownDescription": "%config.keepScannerFiles%"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build:prod",
+    "build": "node esbuild.mjs",
+    "build:prod": "node esbuild.mjs --production",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc -p . --noEmit",
+    "lint": "eslint src test esbuild.mjs",
+    "test": "vitest run",
+    "test:live": "vitest run --config vitest.live.config.mts",
+    "test:integration": "node esbuild.mjs && node test/integration/runTest.mjs",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "@types/node": "^20.19.0",
+    "@types/vscode": "1.85.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.46.0",
+    "vitest": "^4.1.0"
+  }
+}

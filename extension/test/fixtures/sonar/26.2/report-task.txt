@@ -1,0 +1,6 @@
+projectKey=foreshock-sample
+serverUrl=http://127.0.0.1:9000
+serverVersion=26.2.0.119303
+dashboardUrl=http://127.0.0.1:9000/dashboard?id=foreshock-sample
+ceTaskId=cc9de2fd-4332-4aa7-8e88-6c009012662a
+ceTaskUrl=http://127.0.0.1:9000/api/ce/task?id=cc9de2fd-4332-4aa7-8e88-6c009012662a

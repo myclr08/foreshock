@@ -1,0 +1,1 @@
+{"component":{"key":"shop","name":"Shop","qualifier":"TRK","pullRequest":"foreshock-fix-cart","measures":[{"metric":"new_coverage","value":"91.3","bestValue":false},{"metric":"new_lines_to_cover","value":"23"},{"metric":"new_uncovered_lines","value":"2"}]}}

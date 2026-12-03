@@ -1,0 +1,138 @@
+name: Release
+
+# Push a tag `v<version>` (for example `v0.1.0` or `v0.2.0-rc.1`) whose version matches
+# extension/package.json. The workflow runs the checks on Linux and Windows, packages the VSIX
+# once and attaches it (with a SHA-256 file) to the GitHub release of that tag, creating the
+# release if it does not exist. Versions with a suffix and 0.x versions become pre-releases.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - name: Integration test (Linux, virtual display)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run test:integration
+      - name: Integration test
+        if: runner.os == 'Windows'
+        run: npm run test:integration
+
+  package:
+    name: Package
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Version from tag
+        id: version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' is not v<major>.<minor>.<patch>[-suffix]"
+            exit 1
+          fi
+          manifest="$(node -p "require('./package.json').version")"
+          if [ "$manifest" != "$version" ]; then
+            echo "::error::Tag version $version differs from extension/package.json version $manifest"
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$version" == *-* || "$version" == 0.* ]]; then prerelease=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - run: npm ci
+      - name: Package the VSIX
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          npx @vscode/vsce package -o "foreshock-$VERSION.vsix"
+          sha256sum "foreshock-$VERSION.vsix" > "foreshock-$VERSION.vsix.sha256"
+          ls -l foreshock-*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix
+          path: |
+            extension/foreshock-${{ steps.version.outputs.version }}.vsix
+            extension/foreshock-${{ steps.version.outputs.version }}.vsix.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Attach to the GitHub release
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: dist
+
+      - name: Create or update the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+          PRERELEASE: ${{ needs.package.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          files=("dist/foreshock-$VERSION.vsix" "dist/foreshock-$VERSION.vsix.sha256")
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            flags=()
+            if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+            gh release create "$tag" "${files[@]}" "${flags[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Foreshock $VERSION" \
+              --notes "Install: download foreshock-$VERSION.vsix, then \`code --install-extension foreshock-$VERSION.vsix\` (or Extensions view > ... > Install from VSIX...).
+
+          Requirements: SonarQube Server Developer Edition or higher, a user token with Browse and Execute Analysis, the .NET SDK, git and SonarScanner for .NET (\`dotnet tool install --global dotnet-sonarscanner\`, or set \`foreshock.scannerPath\`). See extension/README.md and extension/CHANGELOG.md."
+          fi

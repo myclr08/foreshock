@@ -1,0 +1,9 @@
+{"total":3,"p":1,"ps":500,"paging":{"pageIndex":1,"pageSize":500,"total":3},"effortTotal":25,"issues":[
+{"key":"AYx1","rule":"csharpsquid:S3776","severity":"CRITICAL","component":"legacy-app:src/Billing/Invoice.cs","project":"legacy-app","line":12,"hash":"h1","textRange":{"startLine":12,"endLine":12,"startOffset":20,"endOffset":27},"flows":[],"status":"OPEN","message":"Refactor this method to reduce its Cognitive Complexity from 22 to the 15 allowed.","effort":"12min","debt":"12min","tags":["brain-overload"],"type":"CODE_SMELL","scope":"MAIN","pullRequest":"foreshock-feature-billing"},
+{"key":"AYx2","rule":"csharpsquid:S1481","severity":"MINOR","component":"legacy-app:src/Billing/Invoice.cs","project":"legacy-app","line":30,"hash":"h2","textRange":{"startLine":30,"endLine":30,"startOffset":16,"endOffset":21},"flows":[],"status":"OPEN","message":"Remove the unused local variable 'total'.","effort":"5min","debt":"5min","tags":["unused"],"type":"CODE_SMELL","scope":"MAIN","pullRequest":"foreshock-feature-billing"},
+{"key":"AYx3","rule":"csharpsquid:S1135","severity":"INFO","component":"legacy-app:src/Billing/Tax.cs","project":"legacy-app","line":4,"hash":"h3","flows":[],"status":"OPEN","message":"Complete the task associated to this 'TODO' comment.","effort":"0min","debt":"0min","tags":["cwe"],"type":"CODE_SMELL","scope":"MAIN","pullRequest":"foreshock-feature-billing"}
+],"components":[
+{"key":"legacy-app:src/Billing/Invoice.cs","enabled":true,"qualifier":"FIL","name":"Invoice.cs","longName":"src/Billing/Invoice.cs","path":"src/Billing/Invoice.cs","pullRequest":"foreshock-feature-billing"},
+{"key":"legacy-app:src/Billing/Tax.cs","enabled":true,"qualifier":"FIL","name":"Tax.cs","longName":"src/Billing/Tax.cs","path":"src/Billing/Tax.cs","pullRequest":"foreshock-feature-billing"},
+{"key":"legacy-app","enabled":true,"qualifier":"TRK","name":"Legacy App","longName":"Legacy App","pullRequest":"foreshock-feature-billing"}
+],"facets":[]}

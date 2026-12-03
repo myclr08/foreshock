@@ -1,0 +1,11 @@
+# Everything is bundled into dist/; ship only the bundle and the manifest files.
+**
+!dist/extension.js
+!media/**
+!l10n/**
+!package.json
+!package.nls.json
+!package.nls.*.json
+!README.md
+!CHANGELOG.md
+!LICENSE

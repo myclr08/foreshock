@@ -1,0 +1,1 @@
+{"component":{"key":"legacy-app","name":"Legacy App","qualifier":"TRK","pullRequest":"foreshock-feature-billing","measures":[{"metric":"new_coverage","period":{"index":1,"value":"45.5","bestValue":false}},{"metric":"new_lines_to_cover","period":{"index":1,"value":"22"}},{"metric":"new_uncovered_lines","period":{"index":1,"value":"12","bestValue":false}}]}}

@@ -1,0 +1,30 @@
+SonarScanner for .NET 12.1
+Using the .NET Core version of the SonarScanner for .NET
+Post-processing started.
+00:09:43.146  Starting with SonarScanner for .NET v8 the way the `sonar.projectBaseDir` property is automatically detected has changed and this has an impact on the files that are analyzed and other properties that are resolved relative to it like `sonar.exclusions` and `sonar.test.exclusions`. If you would like to customize the behavior, please set the `sonar.projectBaseDir` property to point to a directory that contains all the source code you want to analyze. The path may be relative (to the directory from which the analysis was started) or absolute.
+00:09:43.184  Using Java found in Analysis Config: /home/user/.sonar/cache/aeab55d064a1a27a3744b0880b9b414077b4ed2b1790817eea3df60aec946431/OpenJDK21U-jre_x64_linux_hotspot_21.0.9_10.tar.gz_extracted/jdk-21.0.9+10-jre/bin/java
+00:09:43.327  INFO: Starting SonarScanner Engine...
+00:09:43.327  INFO: Java 21.0.9 Eclipse Adoptium (64-bit)
+00:09:43.592  INFO: Load global settings
+00:09:43.623  INFO: Load global settings (done) | time=31ms
+00:09:43.624  INFO: Server id: 147B411E-AaI9vDzPJ5mCcIHHccI_
+00:09:43.627  INFO: Loading required plugins
+00:09:43.627  INFO: Load plugins index
+00:09:43.634  INFO: Load plugins index (done) | time=7ms
+00:09:43.635  INFO: Load/download plugins
+00:09:43.643  INFO: Load/download plugins (done) | time=9ms
+00:09:43.749  INFO: Process project properties
+00:09:43.755  INFO: Process project properties (done) | time=6ms
+00:09:43.759  INFO: Project key: foreshock-sample
+00:09:43.759  INFO: Base dir: /work/ns
+00:09:43.759  INFO: Working dir: /work/ns/.sonarqube/out/.sonar
+00:09:43.763  INFO: Load project settings for component key: 'foreshock-sample'
+00:09:43.772  INFO: Load project settings for component key: 'foreshock-sample' (done) | time=9ms
+00:09:43.780  INFO: Load quality profiles
+00:09:43.799  INFO: Load quality profiles (done) | time=19ms
+00:09:43.819  INFO: Load active rules
+00:09:44.035  INFO: Load active rules (done) | time=217ms
+00:09:44.040  INFO: Load analysis cache
+00:09:44.072  ERROR: You're not authorized to analyze this project or the project doesn't exist on SonarQube and you're not authorized to create it. Please contact an administrator.
+00:09:44.088  The scanner engine did not complete successfully
+00:09:44.089  Post-processing failed. Exit code: 1
