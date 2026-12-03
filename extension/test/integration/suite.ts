@@ -80,7 +80,7 @@ function fakeDotnet(calls: string[][]): ProcessRunner {
 }
 
 export async function run(): Promise<void> {
-  const extension = vscode.extensions.getExtension<ForeshockApi>('foreshock-dev.foreshock');
+  const extension = vscode.extensions.getExtension<ForeshockApi>('myclr08.foreshock');
   assert.ok(extension, 'extension installed');
   const api = await extension.activate();
 

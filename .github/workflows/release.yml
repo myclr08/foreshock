@@ -136,3 +136,26 @@ jobs:
 
           Requirements: SonarQube Server Developer Edition or higher, a user token with Browse and Execute Analysis, the .NET SDK, git and SonarScanner for .NET (\`dotnet tool install --global dotnet-sonarscanner\`, or set \`foreshock.scannerPath\`). See extension/README.md and extension/CHANGELOG.md."
           fi
+
+  marketplace:
+    name: Publish to the VS Code Marketplace
+    needs: [package, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: dist
+
+      - name: Publish
+        shell: bash
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VSCE_PAT:-}" ]; then
+            echo "::warning::VSCE_PAT secret is not set; skipping Marketplace publishing."
+            exit 0
+          fi
+          npx --yes @vscode/vsce publish --packagePath "dist/foreshock-$VERSION.vsix"

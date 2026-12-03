@@ -1,7 +1,8 @@
 # Foreshock for VS Code
 
-> **Preview.** Built from the [Foreshock repository](https://github.com/myclr08/foreshock). The
-> publisher ID (`foreshock-dev`) is a placeholder; install the VSIX from the GitHub releases.
+> **Preview.** Source: [github.com/myclr08/foreshock](https://github.com/myclr08/foreshock).
+> Install from the VS Code Marketplace (`myclr08.foreshock`) or download the VSIX from the
+> [GitHub releases](https://github.com/myclr08/foreshock/releases) (Extensions view > ... > Install from VSIX...).
 
 **See what SonarQube will say about your pull request before you open it.**
 

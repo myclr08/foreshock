@@ -3,8 +3,13 @@
   "displayName": "Foreshock",
   "description": "%extension.description%",
   "version": "0.1.0",
-  "publisher": "foreshock-dev",
+  "publisher": "myclr08",
   "license": "MIT",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#0b1020",
+    "theme": "dark"
+  },
   "preview": true,
   "repository": {
     "type": "git",
@@ -30,7 +35,11 @@
     "code smells",
     "quality gate",
     "coverage",
-    "pull request"
+    "pull request",
+    "sonar",
+    "sonarscanner",
+    "xunit",
+    "coverlet"
   ],
   "main": "./dist/extension.js",
   "l10n": "./l10n",
