@@ -33,6 +33,11 @@ jobs:
           cache: npm
           cache-dependency-path: extension/package-lock.json
 
+      - name: Cache the VS Code download of the integration test
+        uses: actions/cache@v4
+        with:
+          path: extension/.vscode-test
+          key: vscode-test-${{ runner.os }}-1.85.2
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
