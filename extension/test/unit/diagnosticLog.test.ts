@@ -40,6 +40,21 @@ describe('diagnostic log', () => {
     expect(copied).toContain('<path-1>');
   });
 
+  it('replaces project and test names, dots counting as word boundaries', () => {
+    const text = [
+      'Coverage plan: Acme.Billing.Tests: run new tests only. Only new tests were added (Acme.Billing.Tests.InvoiceTests.RoundsDown). Filter: FullyQualifiedName~Acme.Billing.Tests.InvoiceTests.RoundsDown',
+      'Test file deleted, renamed or moved: tests/Acme.Billing.Tests/InvoiceTests.cs.',
+      'Removed <path-1>; see <server>.',
+    ].join('\n');
+    const copied = redactLog(text, { secrets: [], identifying: { names: ['Acme', 'Acme.Billing.Tests', 'InvoiceTests', 'RoundsDown', 'Acme.Billing.Tests.InvoiceTests.RoundsDown', 'server', 'path'] } });
+    for (const secret of ['Acme', 'InvoiceTests', 'RoundsDown']) {
+      expect(copied).not.toContain(secret);
+    }
+    expect(copied).toContain('Coverage plan: <name-');
+    expect(copied).toContain('FullyQualifiedName~<name-1>');
+    expect(copied).toContain('Removed <path-1>; see <server>.');
+  });
+
   it('keeps the last lines with timestamps', () => {
     const buffer = new LogBuffer(3);
     buffer.add('info', 'a\nb', new Date('2026-01-01T10:00:00.000Z'));

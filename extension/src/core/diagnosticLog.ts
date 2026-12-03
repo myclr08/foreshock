@@ -41,6 +41,8 @@ export interface RedactionOptions {
     branches?: readonly string[];
     paths?: readonly string[];
     userName?: string;
+    /** Project names, test namespaces, classes and methods (`<name-1>`, ...); dots count as word boundaries. */
+    names?: readonly string[];
   };
 }
 
@@ -58,7 +60,8 @@ function replaceAll(text: string, value: string | undefined, replacement: string
 
 /**
  * The log with the token always masked and, when asked, everything that identifies the company or the
- * machine replaced by placeholders (`<server>`, `<project>`, `<pr>`, `<branch-1>`, `<path-1>`, `<user>`).
+ * machine replaced by placeholders (`<server>`, `<project>`, `<pr>`, `<branch-1>`, `<path-1>`,
+ * `<name-1>`, `<user>`).
  */
 export function redactLog(text: string, options: RedactionOptions): string {
   let result = maskSecrets(text, options.secrets);
@@ -91,6 +94,13 @@ export function redactLog(text: string, options: RedactionOptions): string {
     .sort((a, b) => b.length - a.length)
     .forEach((branch, i) => {
       result = replaceAll(result, branch, `<branch-${i + 1}>`, true);
+    });
+  // Longer names first, so "Acme.Billing.Tests" is replaced before "Acme".
+  [...new Set(id.names ?? [])]
+    .filter((n) => n.length >= 3 && !/^(server|server-host|project|pr|branch|path|name|user)$/i.test(n))
+    .sort((a, b) => b.length - a.length)
+    .forEach((name, i) => {
+      result = result.replace(new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'g'), `<name-${i + 1}>`);
     });
   result = replaceAll(result, id.userName, '<user>', true);
   return result;

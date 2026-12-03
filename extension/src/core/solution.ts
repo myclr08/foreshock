@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { parseSolutionText } from '../incremental/msbuild';
 
 const SOLUTION_EXTENSIONS = ['.sln', '.slnx'];
 const SKIPPED_FOLDERS = new Set(['bin', 'obj', 'node_modules', '.git', '.vs', '.vscode', '.idea', 'testresults', 'artifacts', '.sonarqube']);
@@ -84,7 +85,11 @@ export function chooseSolution(workspaceRoot: string, setting: string | undefine
   return { candidates };
 }
 
-/** Project files listed in a `.sln` (`Project(...) = "Name", "path", ...`) or `.slnx` (`<Project Path="..."/>`). */
+/**
+ * Project files listed in a `.sln` (`Project(...) = "Name", "path", ...`) or `.slnx`
+ * (`<Project Path="..."/>`). One parser for the whole extension: the incremental coverage engine
+ * reads the solution the same way.
+ */
 export function solutionProjects(solutionFile: string): string[] {
   let text: string;
   try {
@@ -92,13 +97,5 @@ export function solutionProjects(solutionFile: string): string[] {
   } catch {
     return [];
   }
-  const directory = path.dirname(solutionFile);
-  const projects: string[] = [];
-  const pattern = solutionFile.toLowerCase().endsWith('.slnx')
-    ? /<Project\b[^>]*\bPath\s*=\s*"([^"]+\.(?:cs|vb|fs)proj)"/gi
-    : /^Project\("\{[^}]+\}"\)\s*=\s*"[^"]*"\s*,\s*"([^"]+\.(?:cs|vb|fs)proj)"/gim;
-  for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
-    projects.push(path.resolve(directory, match[1].replace(/\\/g, path.sep).replace(/\//g, path.sep)));
-  }
-  return projects;
+  return parseSolutionText(solutionFile, text);
 }

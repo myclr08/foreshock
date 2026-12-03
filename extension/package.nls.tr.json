@@ -36,5 +36,8 @@
   "config.tokenTransport.environment": "Ortam değişkenleri (`SONAR_TOKEN`, `SONARQUBE_SCANNER_PARAMS`): hiçbir komut satırında görünmez.",
   "config.tokenTransport.argument": "`/d:sonar.token=…` argümanları (çıktıda maskelenir). Scanner çalışırken kullanıcınızın diğer süreçlerine görünür; yalnız scanner'ınız ortamı okumuyorsa kullanın.",
   "config.analysisTimeoutSeconds": "Sunucunun yüklenen analizi işlemesi için ne kadar beklenecek.",
-  "config.keepScannerFiles": "Çalışmadan sonra scanner'ın `.sonarqube` klasörünü sakla. Kapalıyken silinir; çünkü o klasör durdukça o klasördeki normal build'leriniz de Sonar analizcilerini çalıştırır."
+  "config.keepScannerFiles": "Çalışmadan sonra scanner'ın `.sonarqube` klasörünü sakla. Kapalıyken silinir; çünkü o klasör durdukça o klasördeki normal build'leriniz de Sonar analizcilerini çalıştırır.",
+  "command.runAllTestsAndCheckGate": "Tüm Testleri Çalıştır ve Quality Gate'i Kontrol Et",
+  "command.clearCoverageCache": "Coverage Önbelleğini Temizle",
+  "config.coverage.incremental": "`Testleri Çalıştır ve Quality Gate'i Kontrol Et` için artımlı coverage: ilk çalıştırmadan sonra yalnız coverage'ı değişen test projelerini (ya da yalnız yeni testleri) çalıştırır ve taze raporları, geri kalanların önbellekteki raporlarıyla birlikte gönderir. Sonuç tam çalıştırmayla aynıdır (kurallar ve sınırlar README'de). coverlet ile çalışır; dotnet-coverage ile her çalıştırma tam çalıştırmadır. `Tüm Testleri Çalıştır ve Quality Gate'i Kontrol Et` her zaman hepsini çalıştırır. Önbellek solution'ın yanındaki `.foreshock/` klasöründedir (git yok sayar)."
 }

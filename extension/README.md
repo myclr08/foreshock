@@ -14,7 +14,8 @@ it:
    of your changes.
 2. **Run Tests & Check Quality Gate**: also runs your **unit tests** with coverage, sends the
    coverage with the analysis and shows whether the **quality gate** passes, condition by
-   condition (for example *Coverage on New Code 62.5%, required ≥ 80.0%*).
+   condition (for example *Coverage on New Code 62.5%, required ≥ 80.0%*). After the first run
+   only what changed runs again (see [Incremental coverage](#incremental-coverage)).
 
 You enter the server URL and a personal token **once**.
 
@@ -58,7 +59,8 @@ Results:
   file (rule, severity, message; click to open the file at the line), **Open in SonarQube**.
 - **Problems panel**: one entry per code smell, source `Foreshock`; the rule links to the issue on
   the server. Cleared when a new run starts.
-- **Status bar**: the running step (click to cancel), then *Gate passed / failed · N code smells*.
+- **Status bar**: the running step (click to cancel), then *Gate passed / failed · N code smells*
+  (*· incremental* when only part of the tests ran).
 - **Output → Foreshock**: every step with its duration, the exact commands (token masked), every
   HTTP call, the scanner output.
 
@@ -73,6 +75,51 @@ quality gate (it would fail on coverage only): the view says *not evaluated: run
 the gate*. The gate of your last test run stays visible, marked **stale** once a later Analyze
 Changes replaced it on the server.
 
+## Incremental coverage
+
+Typical loop: the gate fails on coverage, you add a few tests, you run again. With
+`foreshock.coverage.incremental` on (the default), the second run executes **only your new
+tests**, yet SonarQube still receives the **complete** coverage. Every analysis of a pull request
+replaces the previous one, so Foreshock always sends the reports of the projects it did not run
+(from its cache) together with the fresh ones.
+
+**What runs when**, per test project:
+
+| Since the last run | What runs |
+|---|---|
+| Nothing it depends on changed | nothing: its cached coverage is reused |
+| Only **new tests** were added (new test methods or classes; existing code untouched) | only the new tests (`dotnet test --filter`) |
+| Production code, a project file, test data, or an existing test changed; a test was deleted | the whole project |
+| A new test project | the whole project |
+| Build/test settings, coverage tool, .NET SDK, `Directory.Build.*`, `global.json`, `NuGet.config` or the solution changed | everything (full run) |
+
+The first run (no cache yet) is a full run. **Foreshock: Run All Tests & Check Quality Gate**
+always runs everything (and refills the cache); **Foreshock: Clear Coverage Cache** deletes the
+cache. The view's last run shows *Test run: incremental — 1 project ran (3 new tests), 1 reused*,
+with each project's action and the reason; the output lists the whole plan.
+
+**Why the result is exact.** Coverage is a union: a line is covered when any test covers it.
+Adding independent tests can only add covered lines; existing tests and the code they run are
+unchanged, so their cached coverage is still right. Foreshock hashes every file each test project
+depends on (its project references, transitively) and compares changed test files token by token,
+so anything other than a pure addition (an edited test body, a new field or constructor, a
+changed setup method, a new attribute with wider effect) runs the whole project. Cached reports
+are also checked against the source files they cover. When in doubt, it runs more, never less.
+
+**Limits.** The shortcut assumes tests are independent and deterministic. Tests that share state
+(static fields, shared fixtures, a database), depend on time, randomness, the network or files
+outside the projects, or enumerate the test assembly by reflection can cover different lines in a
+full run; use **Run All Tests** when that matters. Projects loaded by path or reflection rather
+than `ProjectReference` are not tracked, and floating NuGet versions (`1.*`) can change without any
+file changing (pin them or use a lock file). Incremental mode needs **coverlet**; with
+dotnet-coverage every run is a full run. Test projects in Microsoft.Testing.Platform mode rerun
+whole instead of running only new tests. The cache is per machine and checkout.
+
+**The cache** is in `.foreshock/` next to the solution, with a `.gitignore` inside so git ignores
+it. One run uses it at a time; a second VS Code window waits with an explanation. With a pull
+request analysis nothing changes on the server side: only which tests run locally and which report
+files the scanner gets. The full rules: [docs/incremental-coverage.md](https://github.com/myclr08/foreshock/blob/main/docs/incremental-coverage.md).
+
 ### What counts as your change
 
 SonarQube analyzes the files your **branch commits** changed compared with the base branch.
@@ -86,8 +133,8 @@ scanner uses the local one) and on shallow clones.
 Errors say what to do and offer a button: connect again (expired token), install the scanner,
 run `dotnet restore` once (Foreshock never restores), fetch the base branch, select the project.
 **Foreshock: Copy Diagnostic Log** copies the log with the token removed; the second option also
-replaces the server address, project and pull request keys, branch names, local paths and your
-user name, so you can share it outside your company.
+replaces the server address, project and pull request keys, branch names, local paths, project
+and test names and your user name, so you can share it outside your company.
 
 ## Requirements
 
@@ -123,6 +170,7 @@ user name, so you can share it outside your company.
 | `foreshock.tokenTransport` | `environment` | `environment` (`SONARQUBE_SCANNER_PARAMS`) or `argument` (`/d:sonar.token=`, masked). |
 | `foreshock.analysisTimeoutSeconds` | `600` | How long to wait for the server to process the analysis. |
 | `foreshock.keepScannerFiles` | `false` | Keep `.sonarqube/` after a run (it instruments later builds while it exists). |
+| `foreshock.coverage.incremental` | `true` | Run only what changed and reuse cached coverage ([Incremental coverage](#incremental-coverage)). |
 
 ## Limits
 

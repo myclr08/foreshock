@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { stepLabel } from './messages';
-import type { ViewState } from './resultsView';
+import { testRunDescription, type ViewState } from './resultsView';
 
 /** Status bar item: running step (click cancels), or the last result (click opens the view). */
 export class StatusBar implements vscode.Disposable {
@@ -35,16 +35,18 @@ export class StatusBar implements vscode.Disposable {
       const smells = state.last.issueTotal;
       const smellText = smells === 0 ? vscode.l10n.t('no code smells') : vscode.l10n.t('{0} code smells', smells);
       const gate = state.last.kind === 'gate' ? state.last.gate : undefined;
+      const testRun = state.last.kind === 'gate' ? testRunDescription(state.last) : undefined;
       if (gate) {
         const passed = gate.status === 'OK';
-        text = `${passed ? '$(pass)' : '$(error)'} ${passed ? vscode.l10n.t('Gate passed') : vscode.l10n.t('Gate failed')} · ${smellText}`;
+        const incremental = state.last.incremental?.mode === 'incremental' ? ` · ${vscode.l10n.t('incremental')}` : '';
+        text = `${passed ? '$(pass)' : '$(error)'} ${passed ? vscode.l10n.t('Gate passed') : vscode.l10n.t('Gate failed')} · ${smellText}${incremental}`;
         background = passed ? undefined : 'statusBarItem.errorBackground';
       } else {
         text = `${smells === 0 ? '$(check)' : '$(warning)'} ${smellText}`;
         background = smells > 0 ? 'statusBarItem.warningBackground' : undefined;
       }
       command = 'workbench.view.extension.foreshock';
-      tooltip = vscode.l10n.t('Foreshock: last result. Click to open the view.');
+      tooltip = vscode.l10n.t('Foreshock: last result. Click to open the view.') + (testRun ? `\n${vscode.l10n.t('Tests: {0}.', testRun)}` : '');
     } else {
       text = '$(shield) Foreshock';
       command = 'workbench.view.extension.foreshock';

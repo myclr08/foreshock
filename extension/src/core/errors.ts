@@ -33,7 +33,8 @@ export type ErrorCode =
   | 'analysisTimeout'
   | 'apiError'
   | 'cancelled'
-  | 'busy';
+  | 'busy'
+  | 'cacheLocked';
 
 export class ForeshockError extends Error {
   constructor(

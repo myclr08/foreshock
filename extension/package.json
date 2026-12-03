@@ -2,7 +2,7 @@
   "name": "foreshock",
   "displayName": "Foreshock",
   "description": "%extension.description%",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "myclr08",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -82,6 +82,17 @@
         "title": "%command.runTestsAndCheckGate%",
         "category": "Foreshock",
         "icon": "$(beaker)"
+      },
+      {
+        "command": "foreshock.runAllTestsAndCheckGate",
+        "title": "%command.runAllTestsAndCheckGate%",
+        "category": "Foreshock",
+        "icon": "$(run-all)"
+      },
+      {
+        "command": "foreshock.clearCoverageCache",
+        "title": "%command.clearCoverageCache%",
+        "category": "Foreshock"
       },
       {
         "command": "foreshock.cancel",
@@ -178,6 +189,16 @@
           "command": "foreshock.openInSonarQube",
           "when": "view == foreshock.results && foreshock.hasResult",
           "group": "navigation@4"
+        },
+        {
+          "command": "foreshock.runAllTestsAndCheckGate",
+          "when": "view == foreshock.results && !foreshock.running",
+          "group": "coverage@1"
+        },
+        {
+          "command": "foreshock.clearCoverageCache",
+          "when": "view == foreshock.results && !foreshock.running",
+          "group": "coverage@2"
         },
         {
           "command": "foreshock.connect",
@@ -345,6 +366,12 @@
           "default": false,
           "scope": "resource",
           "markdownDescription": "%config.keepScannerFiles%"
+        },
+        "foreshock.coverage.incremental": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "%config.coverage.incremental%"
         }
       }
     }

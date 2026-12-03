@@ -91,6 +91,11 @@ export function presentError(error: ForeshockError): ErrorPresentation {
       return { message: vscode.l10n.t('Cancelled.'), actions: [] };
     case 'busy':
       return { message: vscode.l10n.t('A Foreshock run is already in progress.'), actions: [] };
+    case 'cacheLocked':
+      return {
+        message: vscode.l10n.t('Another Foreshock run (process {0}, probably another VS Code window) is using the coverage cache of this solution. Wait for it to finish, or delete {1} if no such run exists.', a[0] ?? '?', a[1] ?? ''),
+        actions: ['showOutput'],
+      };
     default:
       return { message: error.message, actions: ['showOutput'] };
   }

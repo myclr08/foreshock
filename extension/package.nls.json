@@ -36,5 +36,8 @@
   "config.tokenTransport.environment": "Environment variables (`SONAR_TOKEN`, `SONARQUBE_SCANNER_PARAMS`): never visible on a command line.",
   "config.tokenTransport.argument": "`/d:sonar.token=…` arguments (masked in the output). Visible to other processes of your user while the scanner runs; use only if your scanner ignores the environment.",
   "config.analysisTimeoutSeconds": "How long to wait for the server to process an uploaded analysis.",
-  "config.keepScannerFiles": "Keep the scanner's `.sonarqube` folder after a run. Off: it is removed, because while it exists your normal builds in that folder still run the Sonar analyzers."
+  "config.keepScannerFiles": "Keep the scanner's `.sonarqube` folder after a run. Off: it is removed, because while it exists your normal builds in that folder still run the Sonar analyzers.",
+  "command.runAllTestsAndCheckGate": "Run All Tests & Check Quality Gate",
+  "command.clearCoverageCache": "Clear Coverage Cache",
+  "config.coverage.incremental": "Incremental coverage for `Run Tests & Check Quality Gate`: after the first run, run only the test projects (or only the new tests) whose coverage changed, and send their fresh reports together with the cached reports of the rest. The result equals a full run (see the README for the rules and limits). Works with coverlet; with dotnet-coverage every run is a full run. `Run All Tests & Check Quality Gate` always runs everything. The cache is kept in `.foreshock/` next to the solution (ignored by git)."
 }

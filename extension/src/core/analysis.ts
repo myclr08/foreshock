@@ -1,9 +1,27 @@
+import * as os from 'os';
 import * as fs from 'fs';
 import * as path from 'path';
 import { decideCoverage, parseTestSummary, type CoverageSetting, type CoverageTool, type TestSummary } from './coverage';
 import { buildErrors, classifyScannerOutput, ForeshockError, fromApiError, looksLikeMissingRestore } from './errors';
 import { currentBranch, defaultPullRequestKey, gitSnapshot, pullRequestScope, repositoryRoot, resolveBaseRef, runGit, type GitRunner } from './git';
 import { formatDuration, maskingLogger, maskSecrets, type Logger } from './logger';
+import {
+  acquireCacheLock,
+  commitIncrementalRun,
+  coverageCacheDirectory,
+  describeIncremental,
+  engineSettings,
+  executePlan,
+  identifyingNames,
+  planIncrementalRun,
+  runSettingsHaveFilter,
+  scannerReportPaths,
+  splitUserFilter,
+  usesTestingPlatform,
+  type CacheLock,
+  type ExecuteOutcome,
+  type IncrementalSummary,
+} from './incrementalCoverage';
 import { formatCommand } from './paths';
 import type { ProcessRunner, RunResult } from './processRunner';
 import { ceTaskIdFromOutput, readReportTask } from './reportTask';
@@ -14,6 +32,8 @@ import {
   javaAvailable,
   lookupTools,
   scannerEnvironment,
+  scannerPath,
+  testInvocation,
   testPlan,
   type PullRequest,
   type ScannerInvocation,
@@ -21,6 +41,8 @@ import {
   type TokenTransport,
 } from './scanner';
 import { scannerProvisionsJre, scannerSupportsTokenProperty, isSupported } from './serverVersion';
+import { solutionProjects } from './solution';
+import { reportsPathsProperty, type Plan } from '../incremental';
 import type { CeTask, GateStatus, IssuePage, ServerInfo, SonarClient, SonarIssue } from './sonarClient';
 
 export type RunKind = 'smells' | 'gate';
@@ -62,6 +84,12 @@ export interface RunInput {
   testTargets?: TestTarget[];
   /** Exact coverage report paths for the scanner instead of the default patterns. */
   coverageReportPaths?: string[];
+  /**
+   * Incremental coverage (docs/incremental-coverage.md): run only the tests whose coverage is not
+   * in the cache and send cached + fresh reports. `full` ignores the cache (and refills it).
+   * Absent: one `dotnet test` on the solution, no cache.
+   */
+  incremental?: { full: boolean };
 }
 
 export interface RunDependencies {
@@ -78,6 +106,8 @@ export interface RunDependencies {
   confirmOutsideFiles?: (files: string[]) => Promise<boolean>;
   /** Called for every output line of a child process (already masked by the caller's logger). */
   onOutput?: (line: string) => void;
+  /** Names that identify the code (projects, test names), for the "outside the company" log redaction. */
+  onIdentifiers?: (names: string[]) => void;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -110,6 +140,10 @@ export interface RunResultSummary {
   tests?: TestSummary;
   testsExitCode?: number | null;
   coverageTool?: CoverageTool;
+  /** What the incremental coverage engine did (gate runs in incremental mode). */
+  incremental?: IncrementalSummary;
+  /** Why incremental mode was requested but the tests ran as one full solution run. */
+  incrementalUnavailable?: string;
   pullRequestUrl: string;
   issuesUrl: string;
   steps: StepTiming[];
@@ -154,6 +188,11 @@ export function removeScannerFolder(workingDirectory: string, logger: Logger): v
  * scanner begin, build without restore, tests with coverage (gate), scanner end, wait for the
  * server's background task, then read the issues (and the gate). Throws ForeshockError.
  */
+/** Test projects run side by side: half the logical processors, at least 1, at most 4. */
+function testParallelism(): number {
+  return Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)));
+}
+
 export async function runAnalysis(input: RunInput, deps: RunDependencies, signal: AbortSignal): Promise<RunResultSummary> {
   const { client, settings } = { ...deps, settings: input.settings };
   // The token never reaches the log, whatever the caller's logger does.
@@ -168,6 +207,7 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
   let stepStarted = Date.now();
   let currentStep: StepId | undefined;
   let begun = false;
+  let cacheLock: CacheLock | undefined;
 
   const closeStep = () => {
     if (currentStep) {
@@ -337,6 +377,8 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
     const resultsDirectory = path.join(workingDirectory, '.sonarqube', 'foreshock-tests');
     let coverageTool: CoverageTool | undefined;
     let plan: ReturnType<typeof testPlan> | undefined;
+    let engine: { plan: Plan; userFilter?: string; testArguments: string[] } | undefined;
+    let incrementalUnavailable: string | undefined;
     if (input.kind === 'gate') {
       const decision = await decideCoverage(settings.coverageTool, input.solution, async () => tools.dotnetCoverage, repository);
       coverageTool = decision.tool;
@@ -350,16 +392,70 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
         warnings.push('No coverage is collected (see the output). A coverage condition of the quality gate will have no value or fail.');
         logger.warn(warnings[warnings.length - 1]);
       }
-      plan = testPlan({
-        dotnetPath: settings.dotnetPath,
-        solution: input.solution,
-        tool: decision.tool,
-        resultsDirectory,
-        buildArguments: settings.buildArguments,
-        testArguments: settings.testArguments,
-        targets: input.testTargets,
-        reportPaths: input.coverageReportPaths,
-      });
+      const projectFiles = solutionProjects(input.solution);
+      deps.onIdentifiers?.(identifyingNames(projectFiles, undefined));
+      if (input.incremental) {
+        incrementalUnavailable =
+          decision.tool === 'dotnet-coverage'
+            ? 'incremental coverage works with coverlet (OpenCover reports) only; with dotnet-coverage every run is a full run'
+            : decision.tool === 'none'
+              ? 'no coverage is collected'
+              : decision.testProjects.length === decision.withoutCoverlet.length
+                ? 'no test project collects coverage with coverlet'
+                : undefined;
+        if (!incrementalUnavailable) {
+          cacheLock = acquireCacheLock(input.solution);
+          try {
+            const planned = await planEngine(input, decision.testProjects.filter((p) => !decision.withoutCoverlet.includes(p)));
+            if ('unavailable' in planned) {
+              incrementalUnavailable = planned.unavailable;
+            } else {
+              engine = planned;
+            }
+          } catch (error) {
+            if (error instanceof ForeshockError) {
+              throw error;
+            }
+            incrementalUnavailable = `the coverage cache could not be planned (${(error as Error).message})`;
+          }
+          if (!engine) {
+            cacheLock.release();
+            cacheLock = undefined;
+          }
+        }
+        if (incrementalUnavailable) {
+          logger.info(`Tests: one full run of the solution, because ${incrementalUnavailable}.`);
+        }
+      }
+      if (engine) {
+        // Projects without coverlet add no coverage: they run whole every time, without the collector.
+        const extraTargets: TestTarget[] = decision.withoutCoverlet.map((p, i) => ({ path: p, resultsDirectory: path.join(resultsDirectory, `${i + 1}-${path.basename(p, path.extname(p))}`) }));
+        const reports = scannerReportPaths(engine.plan);
+        plan = testPlan({
+          dotnetPath: settings.dotnetPath,
+          solution: input.solution,
+          tool: 'none',
+          resultsDirectory,
+          buildArguments: settings.buildArguments,
+          testArguments: settings.testArguments,
+          targets: extraTargets,
+          trxPaths: [...reports.trx, ...extraTargets.map((t) => `${scannerPath(t.resultsDirectory)}/**/*.trx`)],
+        });
+        plan.properties[reportsPathsProperty(engine.plan.coverageFormat)] = reports.coverage.map(scannerPath).join(',');
+        plan.coverageReports = reports.coverage;
+        deps.onIdentifiers?.(identifyingNames(projectFiles, summarize(engine.plan)));
+      } else {
+        plan = testPlan({
+          dotnetPath: settings.dotnetPath,
+          solution: input.solution,
+          tool: decision.tool,
+          resultsDirectory,
+          buildArguments: settings.buildArguments,
+          testArguments: settings.testArguments,
+          targets: input.testTargets,
+          reportPaths: input.coverageReportPaths,
+        });
+      }
     }
     checkCancelled();
 
@@ -397,11 +493,32 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
     // 6. Tests with coverage.
     let tests: TestSummary | undefined;
     let testsExitCode: number | null | undefined;
+    let executed: ExecuteOutcome | undefined;
+    let incremental: IncrementalSummary | undefined;
     if (plan) {
-      step('test', coverageTool);
+      step('test', engine ? `${coverageTool}, ${engine.plan.mode}` : coverageTool);
       fs.rmSync(resultsDirectory, { recursive: true, force: true });
       const outputs: string[] = [];
       let failedExit: number | null | undefined;
+      if (engine) {
+        const current = engine;
+        executed = await executePlan({
+          plan: current.plan,
+          userFilter: current.userFilter,
+          command: (baseArgs) => testInvocation({ dotnetPath: settings.dotnetPath, tool: 'coverlet', baseArgs, buildArguments: settings.buildArguments, testArguments: current.testArguments }),
+          run: (command, name) => run(command.command, command.args, dotnetEnvOnly(env), name),
+          logger,
+          parallelism: testParallelism(),
+        });
+        outputs.push(...executed.outputs);
+        failedExit = executed.failedExit;
+        incremental = { ...summarize(executed.plan), projects: executed.projects };
+        for (const project of executed.projects.filter((p) => p.problem)) {
+          warnings.push(`The coverage of ${project.name} is incomplete in this analysis: ${project.problem}. It runs again next time.`);
+          logger.warn(warnings[warnings.length - 1]);
+        }
+        logger.info(`Tests: ${describeIncremental(incremental)}.`);
+      }
       for (const command of plan.commands) {
         const tested = await run(command.command, command.args, dotnetEnvOnly(env), coverageTool === 'dotnet-coverage' ? 'dotnet-coverage' : 'dotnet test');
         outputs.push(tested.output);
@@ -425,7 +542,9 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
         warnings.push(`${tests.failed} test(s) failed. Coverage is still sent; failed tests may lower it.`);
         logger.warn(warnings[warnings.length - 1]);
       }
-      const reports = [...new Set([resultsDirectory, ...(input.testTargets ?? []).map((t) => t.resultsDirectory)])].flatMap(listFiles).filter((f) => /coverage\.(opencover\.)?xml$/i.test(f));
+      const reports = engine
+        ? plan.coverageReports.filter((f) => fs.existsSync(f))
+        : [...new Set([resultsDirectory, ...(input.testTargets ?? []).map((t) => t.resultsDirectory)])].flatMap(listFiles).filter((f) => /coverage\.(opencover\.)?xml$/i.test(f));
       logger.info(`Coverage reports: ${reports.length > 0 ? reports.join(', ') : 'none found'}.`);
       if (coverageTool !== 'none' && reports.length === 0) {
         warnings.push(`No coverage report was written under ${resultsDirectory}. The coverage condition will have no value.`);
@@ -438,6 +557,21 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
     const end = await run(scanner.command, endArgs(scanner, scannerSettings), scanEnv, 'scanner end');
     if (end.exitCode !== 0) {
       throw classifyScannerOutput('end', end.output, client.serverUrl) ?? new ForeshockError('scannerFailed', `The scanner's end step failed (exit code ${end.exitCode}).`, ['end', String(end.exitCode)]);
+    }
+    if (executed && incremental) {
+      // The analysis is uploaded: record what this run's reports cover for the next run.
+      try {
+        const outcome = await commitIncrementalRun(executed.plan, executed.results);
+        incremental.committed = true;
+        incremental.dropped = outcome.dropped.map((d) => ({ name: executed?.plan.projects.find((p) => p.key === d.key)?.name ?? d.key, reason: d.reason }));
+        for (const dropped of incremental.dropped) {
+          logger.info(`Coverage cache: ${dropped.name} not recorded (${dropped.reason}); it runs again next time.`);
+        }
+        logger.info(`Coverage cache updated (${coverageCacheDirectory(input.solution)}).`);
+      } catch (error) {
+        warnings.push(`The coverage cache could not be updated (${(error as Error).message}); the next run is a full run.`);
+        logger.warn(warnings[warnings.length - 1]);
+      }
     }
     const report = readReportTask(workingDirectory);
     const taskId = report.task?.ceTaskId ?? ceTaskIdFromOutput(end.output);
@@ -510,6 +644,8 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
       tests,
       testsExitCode,
       coverageTool,
+      incremental,
+      incrementalUnavailable,
       pullRequestUrl: client.pullRequestUrl(input.projectKey, prKey),
       issuesUrl: client.issuesUrl(input.projectKey, prKey),
       steps: timings,
@@ -525,10 +661,60 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
     }
     throw failure;
   } finally {
+    cacheLock?.release();
     if (begun && !settings.keepScannerFiles) {
       removeScannerFolder(workingDirectory, logger);
     }
   }
+
+  /** Plans the incremental run (the cache lock is held), or says why the tests run the v0.1 way. */
+  async function planEngine(runInput: RunInput, coverletProjects: string[]): Promise<{ plan: Plan; userFilter?: string; testArguments: string[] } | { unavailable: string }> {
+    const version = await run(settings.dotnetPath, ['--version'], dotnetEnvOnly(env), 'dotnet --version');
+    const sdk = version.exitCode === 0 ? version.output.trim().split(/\r?\n/).pop()?.trim() : undefined;
+    const { filters, rest } = splitUserFilter(settings.testArguments);
+    const filterUsable = filters.length <= 1 && !runSettingsHaveFilter(settings.testArguments, workingDirectory);
+    if (!filterUsable) {
+      logger.info('Tests: new tests run their whole project (several --filter arguments, or a run settings file with its own TestCaseFilter).');
+    }
+    if (!sdk) {
+      logger.warn('"dotnet --version" gave no version: the SDK cannot be compared with the cached run, so this is a full run.');
+    }
+    const engineLogger = logger;
+    const planned = await planIncrementalRun({
+      solution: runInput.solution,
+      testProjects: coverletProjects,
+      full: runInput.incremental?.full === true || !sdk,
+      settings: engineSettings({ buildArguments: settings.buildArguments, testArguments: settings.testArguments, dotnetSdk: sdk ?? 'unknown', solutionDir: workingDirectory }),
+      filterSupported: (project) => {
+        const supported = filterUsable && !usesTestingPlatform(project, workingDirectory);
+        if (!supported && filterUsable) {
+          engineLogger.info(`${path.basename(project)}: Microsoft.Testing.Platform mode (no VSTest --filter), so new tests run the whole project.`);
+        }
+        return supported;
+      },
+    });
+    const plannedFiles = new Set(planned.projects.map((p) => path.resolve(p.project)));
+    const missing = coverletProjects.filter((p) => !plannedFiles.has(path.resolve(p)));
+    if (missing.length > 0) {
+      return { unavailable: `the coverage engine could not read ${missing.map((p) => path.basename(p)).join(', ')}` };
+    }
+    for (const line of planned.summary) {
+      logger.info(`Coverage plan: ${line}`);
+    }
+    return { plan: planned, userFilter: filters[0], testArguments: rest };
+  }
+}
+
+/** The plan as a summary for the result (before the tests ran). */
+function summarize(plan: Plan): IncrementalSummary {
+  return {
+    mode: plan.mode,
+    fullReason: plan.fullReason,
+    projects: plan.projects.map((p) => ({ name: p.name, project: p.project, action: p.action, reason: p.reason, newTests: p.newTests })),
+    removed: plan.removedProjects.map((p) => path.basename(p.project, path.extname(p.project))),
+    dropped: [],
+    committed: false,
+  };
 }
 
 /** The test run does not need the token. */

@@ -10,6 +10,7 @@ import {
   lookupTools,
   parseToolList,
   scannerEnvironment,
+  testInvocation,
   testPlan,
   type ScannerInvocation,
 } from '../../src/core/scanner';
@@ -80,7 +81,7 @@ describe('scanner commands', () => {
     expect(coverlet.commands).toEqual([
       {
         command: 'dotnet',
-        args: ['test', 'S.sln', '--no-build', '--nologo', '--logger', 'trx', '--results-directory', dir, '--configuration', 'Release', '--collect', 'XPlat Code Coverage;Format=opencover', '--settings', 'a b.runsettings'],
+        args: ['test', 'S.sln', '--no-build', '--results-directory', dir, '--nologo', '--logger', 'trx', '--configuration', 'Release', '--collect', 'XPlat Code Coverage;Format=opencover', '--settings', 'a b.runsettings'],
       },
     ]);
     const slash = dir.split(path.sep).join('/');
@@ -114,6 +115,22 @@ describe('scanner commands', () => {
     expect(plan.commands[1].args).not.toContain('--filter');
     expect(plan.properties['sonar.cs.opencover.reportsPaths']).toBe('/r/merged/coverage.opencover.xml,/r/b/x.xml');
     expect(plan.properties['sonar.cs.vstest.reportsPaths']).toBe('/r/a/**/*.trx,/r/b/**/*.trx');
+
+    // An explicit empty target list runs nothing (every project reuses its cached coverage).
+    const nothing = testPlan({ dotnetPath: 'dotnet', solution: 'S.sln', tool: 'coverlet', resultsDirectory: '/r/all', buildArguments: [], testArguments: [], targets: [], reportPaths: ['/c/a.xml'], trxPaths: ['/c/*.trx'] });
+    expect(nothing.commands).toEqual([]);
+    expect(nothing.properties).toEqual({ 'sonar.cs.vstest.reportsPaths': '/c/*.trx', 'sonar.cs.opencover.reportsPaths': '/c/a.xml' });
+  });
+
+  it('builds one test command from the engine\'s base arguments', () => {
+    const command = testInvocation({
+      dotnetPath: 'dotnet',
+      tool: 'coverlet',
+      baseArgs: ['test', '/s/T.csproj', '--no-build', '--results-directory', '/c/runs/1/T', '--filter', 'FullyQualifiedName~A.B.'],
+      buildArguments: ['-c', 'Release'],
+      testArguments: ['--blame'],
+    });
+    expect(command.args).toEqual(['test', '/s/T.csproj', '--no-build', '--results-directory', '/c/runs/1/T', '--filter', 'FullyQualifiedName~A.B.', '--nologo', '--logger', 'trx', '--configuration', 'Release', '--collect', 'XPlat Code Coverage;Format=opencover', '--blame']);
   });
 });
 

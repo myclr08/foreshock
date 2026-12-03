@@ -220,7 +220,7 @@ export interface TestPlan {
 }
 
 /** Forward slashes: the scanner reads these paths as patterns. */
-function scannerPath(p: string): string {
+export function scannerPath(p: string): string {
   return p.split(path.sep).join('/');
 }
 
@@ -235,11 +235,39 @@ const REPORT_PROPERTY: Record<Exclude<CoverageTool, 'none'>, string> = {
 };
 
 /**
+ * One `dotnet test` command from its base arguments (`test <path> --no-build --results-directory
+ * <dir> [--filter ...]`, as the incremental engine's `dotnetTestArguments` returns them): adds TRX
+ * results, the build's configuration (or `--no-build` would look for the default one), the
+ * coverage collection and the user's test arguments.
+ */
+export function testInvocation(options: { dotnetPath: string; tool: CoverageTool; baseArgs: readonly string[]; buildArguments: readonly string[]; testArguments: readonly string[] }): Command {
+  const dirIndex = options.baseArgs.indexOf('--results-directory');
+  const dir = dirIndex >= 0 ? options.baseArgs[dirIndex + 1] : undefined;
+  const testArgs = [...options.baseArgs, '--nologo', '--logger', 'trx'];
+  const configuration = configurationOf(options.buildArguments);
+  if (configuration && !configurationOf(options.testArguments)) {
+    testArgs.push('--configuration', configuration);
+  }
+  if (options.tool === 'coverlet') {
+    testArgs.push('--collect', COVERLET_COLLECTOR, ...options.testArguments);
+    return { command: options.dotnetPath, args: testArgs };
+  }
+  testArgs.push(...options.testArguments);
+  if (options.tool === 'dotnet-coverage' && dir) {
+    const inner = [options.dotnetPath, ...testArgs].map(quoteForCommandString).join(' ');
+    return { command: options.dotnetPath, args: ['coverage', 'collect', '-f', 'xml', '-o', path.join(dir, 'coverage.xml'), inner] };
+  }
+  return { command: options.dotnetPath, args: testArgs };
+}
+
+/** The coverlet data collector, with OpenCover output. */
+export const COVERLET_COLLECTOR = 'XPlat Code Coverage;Format=opencover';
+
+/**
  * `dotnet test --no-build` with TRX results and the chosen coverage collection, one invocation per
- * target (default: the whole solution in `resultsDirectory`). The configuration of the build (`-c`)
- * is repeated, or `--no-build` would look for the default one. `reportPaths` replaces the default
- * coverage report patterns (for callers that know the exact files, for example per-project runs
- * merged elsewhere).
+ * target (default: the whole solution in `resultsDirectory`; an explicit empty list runs nothing).
+ * `reportPaths` replaces the default coverage report patterns (for callers that know the exact
+ * files, for example per-project runs merged elsewhere); `trxPaths` likewise for the TRX patterns.
  */
 export function testPlan(options: {
   dotnetPath: string;
@@ -250,40 +278,30 @@ export function testPlan(options: {
   testArguments: readonly string[];
   targets?: readonly TestTarget[];
   reportPaths?: readonly string[];
+  trxPaths?: readonly string[];
 }): TestPlan {
-  const targets = options.targets && options.targets.length > 0 ? options.targets : [{ path: options.solution, resultsDirectory: options.resultsDirectory }];
-  const configuration = configurationOf(options.buildArguments);
+  const targets = options.targets ?? [{ path: options.solution, resultsDirectory: options.resultsDirectory }];
   const commands: Command[] = [];
   const trx: string[] = [];
   const coverageReports: string[] = [];
 
   for (const target of targets) {
     const dir = target.resultsDirectory;
-    const testArgs = ['test', target.path, '--no-build', '--nologo', '--logger', 'trx', '--results-directory', dir];
-    if (configuration && !configurationOf(options.testArguments)) {
-      testArgs.push('--configuration', configuration);
-    }
-    if (target.filter) {
-      testArgs.push('--filter', target.filter);
-    }
+    const baseArgs = ['test', target.path, '--no-build', '--results-directory', dir, ...(target.filter ? ['--filter', target.filter] : [])];
+    commands.push(testInvocation({ dotnetPath: options.dotnetPath, tool: options.tool, baseArgs, buildArguments: options.buildArguments, testArguments: options.testArguments }));
     trx.push(`${scannerPath(dir)}/**/*.trx`);
     if (options.tool === 'coverlet') {
-      testArgs.push('--collect', 'XPlat Code Coverage;Format=opencover', ...options.testArguments);
       coverageReports.push(`${scannerPath(dir)}/**/coverage.opencover.xml`);
-      commands.push({ command: options.dotnetPath, args: testArgs });
     } else if (options.tool === 'dotnet-coverage') {
-      testArgs.push(...options.testArguments);
-      const output = path.join(dir, 'coverage.xml');
-      coverageReports.push(scannerPath(output));
-      const inner = [options.dotnetPath, ...testArgs].map(quoteForCommandString).join(' ');
-      commands.push({ command: options.dotnetPath, args: ['coverage', 'collect', '-f', 'xml', '-o', output, inner] });
-    } else {
-      testArgs.push(...options.testArguments);
-      commands.push({ command: options.dotnetPath, args: testArgs });
+      coverageReports.push(scannerPath(path.join(dir, 'coverage.xml')));
     }
   }
 
-  const properties: Record<string, string> = { 'sonar.cs.vstest.reportsPaths': trx.join(',') };
+  const properties: Record<string, string> = {};
+  const trxPaths = options.trxPaths ? options.trxPaths.map(scannerPath) : trx;
+  if (trxPaths.length > 0) {
+    properties['sonar.cs.vstest.reportsPaths'] = trxPaths.join(',');
+  }
   const reports = options.reportPaths && options.reportPaths.length > 0 ? options.reportPaths.map(scannerPath) : coverageReports;
   if (options.tool !== 'none' && reports.length > 0) {
     properties[REPORT_PROPERTY[options.tool]] = reports.join(',');

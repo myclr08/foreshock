@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { isTestProjectText } from '../incremental/msbuild';
 import { solutionProjects } from './solution';
 
 export type CoverageSetting = 'auto' | 'coverlet' | 'dotnet-coverage' | 'none';
@@ -13,13 +14,12 @@ function read(file: string): string {
   }
 }
 
-/** A test project: references the test SDK or a test framework, uses MSTest.Sdk, or sets IsTestProject. */
+/**
+ * A test project: references the test SDK or a test framework, uses MSTest.Sdk, or sets
+ * IsTestProject. The same rule as the incremental coverage engine (one implementation).
+ */
 export function isTestProject(projectFile: string, text = read(projectFile)): boolean {
-  return (
-    /<IsTestProject>\s*true\s*<\/IsTestProject>/i.test(text) ||
-    /Sdk\s*=\s*"MSTest\.Sdk/i.test(text) ||
-    /<PackageReference\b[^>]*Include\s*=\s*"(Microsoft\.NET\.Test\.Sdk|xunit(\.v3)?|xunit\.core|NUnit|MSTest\.TestFramework|MSTest|TUnit)"/i.test(text)
-  );
+  return isTestProjectText(text);
 }
 
 /** `Directory.Build.props`/`.targets` files that apply to a project (its folder and every folder above). */

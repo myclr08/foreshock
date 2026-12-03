@@ -1,6 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { ResolvedIssue, RunKind, RunResultSummary, StepId } from '../core/analysis';
+import type { IncrementalProjectSummary } from '../core/incrementalCoverage';
 import { formatDuration } from '../core/logger';
 import { describeCondition, formatMeasure, severityOf } from '../core/presentation';
 import { stepLabel } from './messages';
@@ -65,6 +66,78 @@ export function gateStatusLabel(status: string): string {
   }
 }
 
+function projectActionLabel(project: IncrementalProjectSummary): string {
+  switch (project.action) {
+    case 'reuse':
+      return vscode.l10n.t('reused cached coverage');
+    case 'runNewTests':
+      return vscode.l10n.t('ran new tests only');
+    case 'rerunProject':
+      return project.escalated ? vscode.l10n.t('ran all tests (the filtered run was not enough)') : vscode.l10n.t('ran all tests');
+    case 'runNewProject':
+      return vscode.l10n.t('ran all tests (not cached)');
+  }
+}
+
+/** "incremental — 1 project ran (3 new tests), 1 reused" for a gate run; undefined for other runs. */
+export function testRunDescription(result: RunResultSummary): string | undefined {
+  const summary = result.incremental;
+  if (!summary) {
+    return result.incrementalUnavailable ? vscode.l10n.t('full run of the solution') : undefined;
+  }
+  const ran = summary.projects.filter((p) => p.action !== 'reuse');
+  const reused = summary.projects.length - ran.length;
+  const newTests = ran.filter((p) => p.action === 'runNewTests').reduce((n, p) => n + (p.newTests?.length ?? 0), 0);
+  let text = ran.length === 0 ? vscode.l10n.t('no project ran') : ran.length === 1 ? vscode.l10n.t('1 project ran') : vscode.l10n.t('{0} projects ran', ran.length);
+  if (newTests > 0) {
+    text += ` (${newTests === 1 ? vscode.l10n.t('1 new test') : vscode.l10n.t('{0} new tests', newTests)})`;
+  }
+  if (summary.mode === 'full') {
+    return `${vscode.l10n.t('full')} — ${text}`;
+  }
+  return `${vscode.l10n.t('incremental')} — ${text}, ${vscode.l10n.t('{0} reused', reused)}`;
+}
+
+function testRunNode(result: RunResultSummary): Node | undefined {
+  const description = testRunDescription(result);
+  if (!description) {
+    return undefined;
+  }
+  const summary = result.incremental;
+  if (!summary) {
+    return { label: vscode.l10n.t('Test run'), description, tooltip: vscode.l10n.t('Incremental coverage was not used: {0}.', result.incrementalUnavailable ?? ''), icon: icon('run-all') };
+  }
+  const children: Node[] = summary.projects.map((project) => {
+    const lines = [project.reason, ...(project.newTests ?? []).map((t) => `+ ${t}`)];
+    if (project.tests) {
+      lines.push(vscode.l10n.t('{0} passed, {1} failed, {2} skipped', project.tests.passed, project.tests.failed, project.tests.skipped));
+    }
+    if (project.problem) {
+      lines.push(project.problem);
+    }
+    return {
+      label: project.name,
+      description: project.action === 'runNewTests' && project.newTests ? `${projectActionLabel(project)} (${project.newTests.length})` : projectActionLabel(project),
+      tooltip: lines.join('\n'),
+      icon: project.problem ? icon('warning', 'list.warningForeground') : project.action === 'reuse' ? icon('history') : icon('beaker'),
+    };
+  });
+  for (const removed of summary.removed) {
+    children.push({ label: removed, description: vscode.l10n.t('removed from the solution: cached coverage dropped'), icon: icon('trash') });
+  }
+  if (!summary.committed) {
+    children.push({ label: vscode.l10n.t('The coverage cache was not updated: the next run plans from the previous cache.'), icon: icon('info') });
+  }
+  return {
+    label: vscode.l10n.t('Test run'),
+    description,
+    tooltip: summary.fullReason ?? description,
+    icon: icon(summary.mode === 'incremental' ? 'history' : 'run-all'),
+    children,
+    expanded: false,
+  };
+}
+
 function summaryNode(state: ViewState): Node | undefined {
   const last = state.last;
   if (!last) {
@@ -86,6 +159,10 @@ function summaryNode(state: ViewState): Node | undefined {
       description: vscode.l10n.t('{0} passed, {1} failed, {2} skipped', t.passed, t.failed, t.skipped),
       icon: t.failed > 0 ? icon('error', 'testing.iconFailed') : icon('beaker'),
     });
+  }
+  const testRun = testRunNode(last);
+  if (testRun) {
+    children.push(testRun);
   }
   if (last.coverageTool) {
     children.push({ label: vscode.l10n.t('Coverage tool'), description: last.coverageTool, icon: icon('shield') });

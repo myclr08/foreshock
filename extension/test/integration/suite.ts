@@ -60,7 +60,9 @@ function fakeDotnet(calls: string[][]): ProcessRunner {
   return async (options) => {
     calls.push([...options.args]);
     let output = '';
-    if (options.args.includes('list') && options.args.includes('--global')) {
+    if (options.args.includes('--version')) {
+      output = '10.0.100';
+    } else if (options.args.includes('list') && options.args.includes('--global')) {
       output = 'Package Id   Version   Commands\n---\ndotnet-sonarscanner   12.1.0   dotnet-sonarscanner\n';
     } else if (options.args.includes('end')) {
       const file = path.join(options.cwd, '.sonarqube', 'out', '.sonar', 'report-task.txt');
@@ -91,6 +93,8 @@ export async function run(): Promise<void> {
       'foreshock.disconnect',
       'foreshock.analyzeChanges',
       'foreshock.runTestsAndCheckGate',
+      'foreshock.runAllTestsAndCheckGate',
+      'foreshock.clearCoverageCache',
       'foreshock.cancel',
       'foreshock.selectProject',
       'foreshock.selectSolution',
@@ -162,6 +166,39 @@ export async function run(): Promise<void> {
       assert.strictEqual(gate.description, 'Failed');
       assert.ok(gate.children!.some((c) => c.label === 'Coverage on New Code' && c.description === '19.5% (required ≥ 80.0%)'));
       assert.match(api.statusText(), /Gate failed/);
+      // The first run fills the coverage cache: one dotnet test per test project.
+      assert.strictEqual(state.last?.incremental?.mode, 'full');
+      assert.ok(calls.some((c) => c.includes('test') && c.some((a) => a.endsWith('SmellSample.Tests.csproj'))));
+      assert.match(fs.readFileSync(path.join(workspace, '.foreshock', '.gitignore'), 'utf8'), /^\*$/m);
+      const summary = api.tree().find((n) => n.id === 'summary')!;
+      const testRun = summary.children!.find((c) => c.label === 'Test run')!;
+      assert.strictEqual(testRun.description, 'full — 1 project ran');
+      assert.deepStrictEqual(testRun.children!.map((c) => `${c.label}|${c.description}`).slice(0, 1), ['SmellSample.Tests|ran all tests (not cached)']);
+    });
+
+    await step('a second test run is incremental: nothing changed, nothing runs, the cached report is sent', async () => {
+      calls.length = 0;
+      await vscode.commands.executeCommand('foreshock.runTestsAndCheckGate');
+      const state = api.state();
+      assert.strictEqual(state.lastError, undefined, state.lastError?.message);
+      assert.strictEqual(state.last?.incremental?.mode, 'incremental');
+      assert.ok(!calls.some((c) => c[0] === 'test'), calls.map((c) => c.join(' ')).join('\n'));
+      const reports = calls.find((c) => c.includes('begin'))!.find((a) => a.startsWith('/d:sonar.cs.opencover.reportsPaths='))!;
+      assert.match(reports, /\.foreshock\/cache\/runs\/[^,]+\/coverage\.opencover\.xml$/);
+      const summary = api.tree().find((n) => n.id === 'summary')!;
+      assert.strictEqual(summary.children!.find((c) => c.label === 'Test run')!.description, 'incremental — no project ran, 1 reused');
+      assert.match(api.statusText(), /Gate failed · .* · incremental/);
+      assert.match(api.logText(), /Coverage plan: SmellSample\.Tests: reuse cached coverage\./);
+    });
+
+    await step('Run All Tests ignores the cache; Clear Coverage Cache removes it', async () => {
+      calls.length = 0;
+      await vscode.commands.executeCommand('foreshock.runAllTestsAndCheckGate');
+      assert.strictEqual(api.state().last?.incremental?.fullReason, 'A full run was requested.');
+      assert.ok(calls.some((c) => c[0] === 'test'));
+      await vscode.commands.executeCommand('foreshock.clearCoverageCache');
+      assert.ok(!fs.existsSync(path.join(workspace, '.foreshock', 'cache')));
+      assert.match(api.logText(), /Coverage cache cleared/);
     });
 
     await step('a later Analyze Changes keeps the gate visible but marks it stale', async () => {

@@ -6,14 +6,16 @@ Foreshock is a VS Code extension for .NET developers on teams that use SonarQube
 1. builds your solution **without restore**, sends a **pull request analysis** of your branch
    (compared with `master`) to your SonarQube server and lists the **code smells** it finds;
 2. runs your **unit tests**, sends the **coverage** report with the analysis and tells you whether
-   the **quality gate** (for example, coverage on new code) passes.
+   the **quality gate** (for example, coverage on new code) passes. After the first run it runs
+   only what changed (for example just the tests you added) and still sends the complete coverage
+   ([incremental coverage](docs/incremental-coverage.md)).
 
 You enter the server URL and a personal token once.
 
 **User guide (install from VSIX, connect, the two commands, settings, requirements, limits):
 [extension/README.md](extension/README.md).**
 
-> Status: preview (0.1.0). Foreshock is not affiliated with SonarSource. SonarQube and
+> Status: preview (0.2.0). Foreshock is not affiliated with SonarSource. SonarQube and
 > SonarScanner are trademarks of SonarSource SA.
 
 ## Quick start
@@ -37,6 +39,7 @@ gate; the last test run's gate stays visible, marked stale.
 | `extension/` | The VS Code extension (TypeScript). |
 | `docs/DESIGN.md` | Flow, API calls per server version, errors, token security, limits. |
 | `docs/sonar-flow.md` | Server and scanner behaviour verified against a local SonarQube. |
+| `docs/incremental-coverage.md` | The incremental coverage engine: rules, cache, limits. |
 | `scripts/dev-sonar/` | Local SonarQube for development (Community Build). |
 | `samples/` | Sample solution used by the scripts and the live test. |
 
@@ -60,7 +63,10 @@ npm run test:live
 ```
 
 On a Community server (no pull request analysis) it analyzes without pull request parameters
-and checks that the pull request path stops with the Community error.
+and checks that the pull request path stops with the Community error. With
+`FORESHOCK_LIVE_INCREMENTAL=1 FORESHOCK_LIVE_TEST_FILE=<test file in the sample repo>` it also adds a
+test to that file (use a scratch copy), checks that an incremental run runs only that test, and
+that the server's `coverage` / `new_coverage` equal those of a forced full run on the same state.
 
 Releases: push a tag `v<version>` (matching `extension/package.json`); the `Release` workflow
 tests, packages and attaches the VSIX to a GitHub release.
