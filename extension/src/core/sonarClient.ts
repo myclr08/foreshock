@@ -1,3 +1,4 @@
+import type { RuleDescriptionSection } from './copySmells';
 import { SonarApiError } from './errors';
 import { nodeTransport, type HttpTransport } from './http';
 import { formatDuration, nullLogger, type Logger } from './logger';
@@ -480,6 +481,15 @@ export class SonarClient {
         .filter((c) => c.metric && c.op && c.error !== undefined)
         .map((c) => ({ metric: c.metric as string, op: c.op as string, error: String(c.error) })),
     };
+  }
+
+  /**
+   * A rule's description (`api/rules/show`, Browse is enough): the sections of 9.6+ (`descriptionSections`,
+   * HTML) or the older `htmlDesc`.
+   */
+  async ruleDetails(key: string, signal?: AbortSignal): Promise<{ name?: string; sections: RuleDescriptionSection[]; htmlDesc?: string }> {
+    const result = await this.getJson<{ rule?: { name?: string; descriptionSections?: RuleDescriptionSection[]; htmlDesc?: string } }>('/api/rules/show', { key }, { signal });
+    return { name: result.rule?.name, sections: result.rule?.descriptionSections ?? [], htmlDesc: result.rule?.htmlDesc };
   }
 
   /** Effective values of settings for a project (`api/settings/values`): multi-value settings as lists. */

@@ -1,13 +1,15 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { describeReason, fullPlan, missingAnalyses, parsePullRequestCache, planBuild, traversalProject, type BuildPlan, type BuildScopeSetting, type FullBuildReason, type PlannedProject, type PullRequestCache, type TestProjectSetting } from './buildScope';
+import { stampOf, type SourceStamp } from './copySmells';
 import { decideCoverage, parseTestSummary, type CoverageSetting, type CoverageTool, type TestSummary } from './coverage';
 import type { CoverageCounts, FileMetrics } from './coverageMetrics';
 import { buildErrors, classifyScannerOutput, ForeshockError, fromApiError, looksLikeMissingRestore } from './errors';
 import { currentBranch, defaultPullRequestKey, gitSnapshot, gitText, gitVersion, pullRequestScope, repositoryRoot, resolveBaseRef, runGit, type GitRunner } from './git';
 import { buildPolicy, computeLocalCoverage, evaluateCoverage, POLICY_SETTING_KEYS, type CoveragePolicy, type CoverageVerdict } from './localCoverage';
 import { formatDuration, maskingLogger, maskSecrets, type Logger } from './logger';
-import { computeNewCode } from './newCode';
+import { changedFiles, computeNewCode, type ChangedFile } from './newCode';
 import { findOpenCoverReports } from './openCover';
 import { formatCommand } from './paths';
 import type { ProcessRunner, RunResult } from './processRunner';
@@ -15,6 +17,7 @@ import { ceTaskIdFromOutput, readReportTask } from './reportTask';
 import { beginArgs, buildCommand, endArgs, javaAvailable, lookupTools, scannerEnvironment, testPlan, type PullRequest, type ScannerInvocation, type TestPlan, type TokenTransport } from './scanner';
 import { scannerProvisionsJre, scannerSupportsTokenProperty, isSupported } from './serverVersion';
 import { createSnapshot, restoreSnapshot, snapshotBlocker, type ActiveSnapshot, type IncludeChanges } from './snapshot';
+import { loadProjectGraph, type ProjectGraph } from './projectGraph';
 import { projectNames, solutionProjects } from './solution';
 import type { CeTask, GateDefinition, GateStatus, IssuePage, ServerInfo, SonarClient, SonarIssue } from './sonarClient';
 
@@ -26,13 +29,20 @@ import type { CeTask, GateDefinition, GateStatus, IssuePage, ServerInfo, SonarCl
  */
 export type RunKind = 'smells' | 'coverage' | 'full';
 
-export type StepId = 'server' | 'git' | 'tools' | 'begin' | 'build' | 'test' | 'end' | 'wait' | 'results';
+export type StepId = 'server' | 'git' | 'tools' | 'prebuild' | 'begin' | 'build' | 'test' | 'end' | 'wait' | 'results';
 
+/** Steps of a run; `prebuild` (the normal build before `begin`) only when the scanner builds the changed projects only. */
 export const STEPS: Record<RunKind, StepId[]> = {
   smells: ['server', 'git', 'tools', 'begin', 'build', 'end', 'wait', 'results'],
   coverage: ['server', 'git', 'tools', 'build', 'test', 'results'],
   full: ['server', 'git', 'tools', 'begin', 'build', 'test', 'end', 'wait', 'results'],
 };
+
+export function stepsOf(kind: RunKind, changedScope: boolean): StepId[] {
+  const list = STEPS[kind];
+  const begin = list.indexOf('begin');
+  return changedScope && begin >= 0 ? [...list.slice(0, begin), 'prebuild', ...list.slice(begin)] : list;
+}
 
 export interface RunSettings {
   baseBranch: string;
@@ -48,6 +58,10 @@ export interface RunSettings {
   keepScannerFiles: boolean;
   /** What counts as the pull request besides the branch commits (DESIGN.md "Staged changes"). */
   includeChanges: IncludeChanges;
+  /** Scanner runs: build only the changed projects with the analyzers, or the whole solution (DESIGN.md "Build scope"). */
+  buildScope: BuildScopeSetting;
+  /** Changed scope: changed test projects are analyzed (`changed`) or left out (`never`). */
+  analyzeTestProjects: TestProjectSetting;
 }
 
 export interface RunInput {
@@ -137,10 +151,48 @@ export interface RunResultSummary {
   local?: LocalCoverageSummary;
   /** The temporary snapshot of a scanner run (`includeChanges`): how many files it added, or why it was skipped. */
   snapshot?: { mode: IncludeChanges; files: number; skipped?: string };
+  /** Scanner runs: which projects were built with the analyzers, or why the whole solution was. */
+  buildScope?: BuildScopeSummary;
+  /** Scanner runs with pull request parameters: what the scanner said about its incremental analysis cache. */
+  pullRequestCache?: PullRequestCache;
+  /** Content stamps of the issue files at build time (repository-relative path), to tell when a file changed since. */
+  sourceStamps?: Record<string, SourceStamp>;
   pullRequestUrl: string;
   issuesUrl: string;
   steps: StepTiming[];
   warnings: string[];
+}
+
+export interface BuildScopeSummary {
+  scope: 'changed' | 'full';
+  reason?: FullBuildReason;
+  totalProjects: number;
+  projects: PlannedProject[];
+  skippedTests: PlannedProject[];
+  ignoredFiles: { file: string; reason: string }[];
+}
+
+function scopeSummary(plan: BuildPlan): BuildScopeSummary {
+  return { scope: plan.scope, reason: plan.reason, totalProjects: plan.totalProjects, projects: plan.projects, skippedTests: plan.skippedTests, ignoredFiles: plan.ignoredFiles.slice(0, 50) };
+}
+
+/** The plan in the output: analyzed projects with their reasons, or why everything is built. */
+export function logPlan(plan: BuildPlan, logger: Logger): void {
+  if (plan.scope === 'full') {
+    logger.info(`Build scope: full solution build with the analyzers, because ${describeReason(plan.reason ?? { code: 'setting' })}.`);
+    return;
+  }
+  logger.info(`Build scope: changed — ${plan.projects.length} of ${plan.totalProjects} projects get the analyzers (${plan.changedFileCount} changed file(s)), in ${plan.layers.length} layer(s):`);
+  for (const project of plan.projects) {
+    const shown = project.changedFiles.slice(0, 5).join(', ') + (project.changedFiles.length > 5 ? `, … (${project.changedFiles.length})` : '');
+    logger.info(`  [${project.layer + 1}] ${project.name}${project.test ? ' (test project)' : ''}: ${shown}`);
+  }
+  for (const project of plan.skippedTests) {
+    logger.info(`  skipped test project ${project.name} (foreshock.analyzeTestProjects is "never"): ${project.changedFiles.slice(0, 5).join(', ')}`);
+  }
+  for (const item of plan.ignoredFiles.slice(0, 20)) {
+    logger.info(`  not in any project, ignored (${item.reason}): ${item.file}`);
+  }
 }
 
 export const COVERAGE_METRICS = ['coverage', 'new_coverage', 'new_lines_to_cover', 'new_uncovered_lines', 'new_line_coverage', 'new_branch_coverage', 'new_conditions_to_cover', 'new_uncovered_conditions'];
@@ -215,7 +267,7 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
   const kind = input.kind;
   const scannerRun = kind !== 'coverage';
   const withTests = kind !== 'smells';
-  const steps = STEPS[kind];
+  let steps = STEPS[kind];
   const timings: StepTiming[] = [];
   const warnings: string[] = [];
   const started = Date.now();
@@ -224,6 +276,7 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
   let currentStep: StepId | undefined;
   let begun = false;
   let localResults: string | undefined;
+  let pullRequestCache: PullRequestCache | undefined;
 
   const closeStep = () => {
     if (currentStep) {
@@ -434,7 +487,7 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
     }
     let coverageTool: CoverageTool | undefined;
     let testProjects: string[] = [];
-    let plan: TestPlan | undefined;
+    let testRun: TestPlan | undefined;
     if (withTests) {
       const decision = await decideCoverage(settings.coverageTool, input.solution, async () => scannerRun && tools.dotnetCoverage, repository);
       coverageTool = decision.tool;
@@ -454,14 +507,45 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
       if (decision.tool === 'none') {
         warn('No coverage is collected (see the output). A coverage condition of the quality gate will have no value or fail.');
       }
-      plan = testPlan({ dotnetPath: settings.dotnetPath, solution: input.solution, tool: decision.tool, resultsDirectory, buildArguments: settings.buildArguments, testArguments: settings.testArguments });
+      testRun = testPlan({ dotnetPath: settings.dotnetPath, solution: input.solution, tool: decision.tool, resultsDirectory, buildArguments: settings.buildArguments, testArguments: settings.testArguments });
     }
+    // Build scope of the scanner runs: the changed projects only, or the whole solution.
+    let plan: BuildPlan | undefined;
+    let graph: ProjectGraph | undefined;
+    let changed: ChangedFile[] = [];
+    if (scannerRun) {
+      if (scope.mergeBase) {
+        changed = await changedFiles(repository, scope.mergeBase, includeChanges, git).catch((error: Error) => {
+          logger.warn(`Changed files could not be listed: ${error.message}`);
+          return [];
+        });
+      }
+      if (settings.buildScope === 'full') {
+        plan = fullPlan({ code: 'setting' }, undefined, changed);
+      } else if (!scope.mergeBase) {
+        plan = fullPlan({ code: 'noMergeBase' }, undefined, changed);
+      } else {
+        try {
+          graph = loadProjectGraph(input.solution);
+          plan = planBuild({ graph, files: changed, repository, testProjects: settings.analyzeTestProjects });
+        } catch (error) {
+          plan = fullPlan({ code: 'graph', message: (error as Error).message }, undefined, changed);
+        }
+      }
+      logPlan(plan, logger);
+      steps = stepsOf(kind, plan.scope === 'changed');
+    }
+
     if (!scannerRun && fs.existsSync(path.join(workingDirectory, '.sonarqube'))) {
       warn(`${path.join(workingDirectory, '.sonarqube')} exists (left by a scanner run with foreshock.keepScannerFiles): while it exists, builds in this folder run the Sonar analyzers too. Delete it for a faster build.`);
     }
     checkCancelled();
 
     // 4. Scanner begin.
+    // Incremental PR analysis: the scanner downloads the base branch's cache and skips unchanged
+    // files; the cache keys are relative to this base path (CI on Azure Pipelines: the sources
+    // directory, the repository root). foreshock.scannerProperties can override it.
+    const cacheProperties: Record<string, string> = scannerRun && !input.withoutPullRequest ? { 'sonar.pullrequest.cache.basePath': repository } : {};
     const scannerSettings = {
       projectKey: input.projectKey,
       serverUrl: client.serverUrl,
@@ -469,11 +553,38 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
       tokenProperty,
       tokenTransport: settings.tokenTransport,
       pullRequest: input.withoutPullRequest ? undefined : pullRequest,
-      properties: { ...settings.scannerProperties, ...(plan?.properties ?? {}) },
+      properties: { ...cacheProperties, ...settings.scannerProperties, ...(testRun?.properties ?? {}) },
       // The analysis belongs to the branch's HEAD, also when `end` runs on a temporary snapshot.
       revision: headSha,
     };
     const scanEnv = scannerEnvironment(env, scannerSettings);
+
+    // 4a. Changed scope: a normal incremental build without the scanner first, so every project the
+    //     changed ones reference has current outputs (cheap when up to date).
+    const failBuild = (output: string, exitCode: number | null): never => {
+      if (looksLikeMissingRestore(output)) {
+        throw new ForeshockError('restoreNeeded', 'The build needs restored packages: run "dotnet restore" once (Foreshock builds with --no-restore).', [input.solution]);
+      }
+      const errors = buildErrors(output);
+      throw new ForeshockError('buildFailed', `The build failed (exit code ${exitCode}).`, [String(errors.length)], errors.join('\n'));
+    };
+    if (plan?.scope === 'changed') {
+      step('prebuild', 'no analyzers');
+      if (fs.existsSync(path.join(workingDirectory, '.sonarqube'))) {
+        // A leftover scanner folder would instrument this build; begin recreates it.
+        removeScannerFolder(workingDirectory, logger);
+      }
+      const normal = buildCommand(settings.dotnetPath, input.solution, settings.buildArguments, true);
+      const prebuilt = await run(normal.command, normal.args, dotnetEnvOnly(env), 'dotnet build (normal)');
+      if (prebuilt.exitCode !== 0) {
+        if (looksLikeMissingRestore(prebuilt.output) || buildErrors(prebuilt.output).some((e) => /error (CS|BC|FS)\d+/i.test(e))) {
+          failBuild(prebuilt.output, prebuilt.exitCode);
+        }
+        plan = fullPlan({ code: 'prebuildFailed', exitCode: prebuilt.exitCode }, graph, changed);
+        warn(`Building the whole solution with the analyzers: ${describeReason(plan.reason as FullBuildReason)}.`);
+      }
+    }
+
     if (scanner) {
       step('begin');
       logger.info(`Token passed via ${settings.tokenTransport === 'environment' ? 'the environment (SONARQUBE_SCANNER_PARAMS)' : `the ${tokenProperty} argument (masked here)`}.`);
@@ -482,27 +593,55 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
       if (begin.exitCode !== 0) {
         throw classifyScannerOutput('begin', begin.output, client.serverUrl) ?? new ForeshockError('scannerFailed', `The scanner's begin step failed (exit code ${begin.exitCode}).`, ['begin', String(begin.exitCode)]);
       }
+      if (scannerSettings.pullRequest) {
+        pullRequestCache = parsePullRequestCache(begin.output);
+        logger.info(`Incremental PR analysis (scanner): ${describeCache(pullRequestCache)}.`);
+      }
     }
 
-    // 5. Build without restore.
-    step('build');
-    const build = buildCommand(settings.dotnetPath, input.solution, settings.buildArguments, !scannerRun);
-    const built = await run(build.command, build.args, scannerRun ? scanEnv : dotnetEnvOnly(env), 'dotnet build');
-    if (built.exitCode !== 0) {
-      if (looksLikeMissingRestore(built.output)) {
-        throw new ForeshockError('restoreNeeded', 'The build needs restored packages: run "dotnet restore" once (Foreshock builds with --no-restore).', [input.solution]);
+    // 5. Build without restore: the changed projects (with the analyzers), or the whole solution.
+    const sourceStamps = scannerRun ? stampFiles(changed) : {};
+    if (plan?.scope === 'changed') {
+      step('build', `${plan.projects.length} of ${plan.totalProjects} projects`);
+      const traversal = path.join(workingDirectory, '.sonarqube', 'foreshock', 'changed-projects.proj');
+      fs.mkdirSync(path.dirname(traversal), { recursive: true });
+      fs.writeFileSync(traversal, traversalProject(plan.layers, input.solution));
+      logger.info(`Building ${plan.projects.map((p) => p.name).join(', ')} with BuildProjectReferences=false in ${plan.layers.length} layer(s) (${traversal}).`);
+      const partial = await run(settings.dotnetPath, ['build', traversal, '--no-restore', '-nologo', ...settings.buildArguments], scanEnv, 'dotnet build (changed projects)');
+      let fallback: FullBuildReason | undefined;
+      if (partial.exitCode !== 0) {
+        if (looksLikeMissingRestore(partial.output)) {
+          failBuild(partial.output, partial.exitCode);
+        }
+        fallback = { code: 'changedBuildFailed', exitCode: partial.exitCode };
+      } else {
+        const missing = missingAnalyses(plan, path.join(workingDirectory, '.sonarqube'));
+        if (missing.length > 0) {
+          fallback = { code: 'notAnalyzed', projects: missing };
+        }
       }
-      const errors = buildErrors(built.output);
-      throw new ForeshockError('buildFailed', `The build failed (exit code ${built.exitCode}).`, [String(errors.length)], errors.join('\n'));
+      if (fallback) {
+        plan = fullPlan(fallback, graph, changed);
+        warn(`Building the whole solution with the analyzers: ${describeReason(fallback)}.`);
+      }
+    } else {
+      step('build');
+    }
+    if (plan?.scope !== 'changed') {
+      const build = buildCommand(settings.dotnetPath, input.solution, settings.buildArguments, !scannerRun);
+      const built = await run(build.command, build.args, scannerRun ? scanEnv : dotnetEnvOnly(env), 'dotnet build');
+      if (built.exitCode !== 0) {
+        failBuild(built.output, built.exitCode);
+      }
     }
 
     // 6. Tests with coverage: one `dotnet test` on the solution.
     let tests: TestSummary | undefined;
     let testsExitCode: number | null | undefined;
-    if (plan) {
+    if (testRun) {
       step('test', coverageTool);
       fs.rmSync(resultsDirectory, { recursive: true, force: true });
-      const tested = await run(plan.command.command, plan.command.args, dotnetEnvOnly(env), coverageTool === 'dotnet-coverage' ? 'dotnet-coverage' : 'dotnet test');
+      const tested = await run(testRun.command.command, testRun.command.args, dotnetEnvOnly(env), coverageTool === 'dotnet-coverage' ? 'dotnet-coverage' : 'dotnet test');
       testsExitCode = tested.exitCode;
       tests = parseTestSummary(tested.output);
       if (tests) {
@@ -685,11 +824,15 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
       testsExitCode,
       coverageTool,
       snapshot: snapshotInfo,
+      buildScope: plan ? scopeSummary(plan) : undefined,
+      pullRequestCache,
+      sourceStamps: issueStamps(issues, repository, sourceStamps),
       pullRequestUrl: client.pullRequestUrl(input.projectKey, prKey),
       issuesUrl: client.issuesUrl(input.projectKey, prKey),
       steps: timings,
       warnings,
     };
+    logger.info(`Timings: ${timings.map((t) => `${t.step} ${formatDuration(t.durationMs)}`).join(', ')}; build scope ${plan?.scope === 'changed' ? `changed (${plan.projects.length} of ${plan.totalProjects} projects)` : `full (${describeReason(plan?.reason ?? { code: 'setting' })})`}.`);
     logger.info(`Done in ${formatDuration(result.durationMs)}: ${page.total} code smell(s)${gate ? `, quality gate ${gate.status}` : ''}. ${result.pullRequestUrl}`);
     return result;
   } catch (error) {
@@ -707,6 +850,61 @@ export async function runAnalysis(input: RunInput, deps: RunDependencies, signal
       fs.rmSync(localResults, { recursive: true, force: true });
     }
   }
+}
+
+function describeCache(cache: PullRequestCache): string {
+  switch (cache.status) {
+    case 'used':
+      return `${cache.unchanged} of ${cache.total} files unchanged since the base branch's analysis (their analysis is skipped)${cache.basePath ? `; base path ${cache.basePath}` : ''}`;
+    case 'empty':
+      return 'the base branch has no analysis cache on the server (a full analysis is performed)';
+    case 'disabled':
+      return `disabled (${cache.lines.join(' ')})`;
+    case 'error':
+      return `the cache could not be read (${cache.lines.join(' ')})`;
+    default:
+      return 'the scanner did not report on it';
+  }
+}
+
+/** Content stamps of the changed files right before the analyzed build. */
+function stampFiles(files: readonly ChangedFile[]): Record<string, SourceStamp> {
+  const stamps: Record<string, SourceStamp> = {};
+  for (const file of files) {
+    if (file.deleted) {
+      continue;
+    }
+    try {
+      stamps[file.relativePath] = stampOf(fs.readFileSync(file.path, 'utf8'));
+    } catch {
+      // Unreadable or a folder (submodule): no stamp.
+    }
+  }
+  return stamps;
+}
+
+/** The stamps of the files that have issues (others are dropped; a file without a build-time stamp is stamped now). */
+function issueStamps(issues: readonly ResolvedIssue[], repository: string, stamps: Record<string, SourceStamp>): Record<string, SourceStamp> {
+  const result: Record<string, SourceStamp> = {};
+  for (const issue of issues) {
+    if (!issue.localPath) {
+      continue;
+    }
+    const relative = path.relative(repository, issue.localPath).split(path.sep).join('/');
+    if (result[relative]) {
+      continue;
+    }
+    if (stamps[relative]) {
+      result[relative] = stamps[relative];
+      continue;
+    }
+    try {
+      result[relative] = stampOf(fs.readFileSync(issue.localPath, 'utf8'));
+    } catch {
+      // Gone since.
+    }
+  }
+  return result;
 }
 
 /** The test run does not need the token. */

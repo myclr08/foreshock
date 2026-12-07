@@ -1,7 +1,38 @@
 # Changelog
 
-## 0.3.0 (2026-12-07)
+## 0.4.0 (2026-12-07)
 
+Everything since 0.2.0 (0.3.0 was never released).
+
+- **Faster code smells: only the changed projects get the Sonar analyzers**
+  (`foreshock.build.scope`, `changed` by default). A pull request analysis only reports issues on
+  changed code, so Analyze Code Smells and Full Analysis now run a normal incremental
+  `dotnet build --no-restore` first (no analyzers; every referenced project is current), then
+  scanner `begin`, then build only the projects that own changed files with the analyzers
+  (`BuildProjectReferences=false`, dependencies first, independent projects in parallel, one MSBuild
+  call), then `end`. Changed files are the same file set the snapshot uses (`foreshock.includeChanges`);
+  the file-to-project mapping reads the project files (SDK globs, `Compile Include/Remove`, linked
+  files, imports, `Directory.Build.props` properties, deleted and renamed files). The whole solution
+  is built with the analyzers, with the reason in the output and the view, when a file every
+  project depends on changed (`Directory.Build.props/targets`, `Directory.Packages.props`,
+  `global.json`, `.editorconfig`, `.globalconfig`, `NuGet.config`, the solution), a changed file
+  belongs to no project, a project path cannot be resolved without MSBuild, the normal build fails
+  for another reason than a compiler error, the analyzers did not run for a changed project, or
+  `foreshock.build.scope` is `full` (the 0.3 behaviour). On a 40-project test solution: 10.5 s
+  instead of 21.5 s; on the sample, issues on the changed projects identical to a full build.
+- **Test projects** are analyzed only when their own files changed (their test rules count for the
+  gate); `foreshock.analyzeTestProjects: never` leaves them out.
+- **Incremental PR analysis cache**: scanner runs pass `sonar.pullrequest.cache.basePath` (the
+  repository root, as on Azure Pipelines) and report whether the scanner reused the base branch's
+  cache (*Incremental PR analysis: 40 of 68 files unchanged*).
+- The view's last run shows *Analyzed 3 of 212 projects (changed)* with each project and its
+  changed files, or *Full build: <reason>*; the output has every step's duration.
+- **Copy Code Smells** for an AI assistant: view title button (all), file context menu (that file),
+  issue context menu (that issue), Command Palette. Markdown with the branch, files
+  (repository-relative), line or range, rule key and name, severity (MQR or Standard Experience),
+  message and the source lines from disk (up to 15 per issue; a note when the file changed since
+  the analysis). `foreshock.copy.includeRuleDescription` appends each rule's description and how to
+  fix it.
 - **Three buttons** in the view title, the Command Palette and the welcome view:
   - **Analyze Code Smells** (`foreshock.analyzeChanges`, magnifier): scanner, build, code smells
     of the pull request; no tests, no quality gate.

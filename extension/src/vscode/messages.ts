@@ -134,6 +134,8 @@ export function stepLabel(step: StepId): string {
       return vscode.l10n.t('Reading git…');
     case 'tools':
       return vscode.l10n.t('Finding the scanner…');
+    case 'prebuild':
+      return vscode.l10n.t('Building (no analyzers)…');
     case 'begin':
       return vscode.l10n.t('Preparing the analysis…');
     case 'build':

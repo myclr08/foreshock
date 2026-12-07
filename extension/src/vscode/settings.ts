@@ -10,6 +10,8 @@ export interface Settings extends RunSettings {
   solution: string;
   /** foreshock.coverage.showUncoveredLines: info entries in the Problems panel for uncovered new lines (local coverage). */
   showUncoveredLines: boolean;
+  /** foreshock.copy.includeRuleDescription: Copy Code Smells appends each rule's description. */
+  copyRuleDescriptions: boolean;
 }
 
 function strings(value: unknown): string[] {
@@ -38,6 +40,9 @@ export function readSettings(scope?: vscode.Uri): Settings {
     keepScannerFiles: config.get<boolean>('keepScannerFiles', false),
     includeChanges: (['staged', 'committed', 'all'] as const).find((v) => v === config.get<string>('includeChanges', 'staged')) ?? 'staged',
     showUncoveredLines: config.get<boolean>('coverage.showUncoveredLines', false) === true,
+    buildScope: config.get<string>('build.scope', 'changed') === 'full' ? 'full' : 'changed',
+    analyzeTestProjects: config.get<string>('analyzeTestProjects', 'changed') === 'never' ? 'never' : 'changed',
+    copyRuleDescriptions: config.get<boolean>('copy.includeRuleDescription', false) === true,
   };
 }
 
@@ -57,5 +62,8 @@ export function describeSettings(settings: Settings): Record<string, string> {
     keepScannerFiles: String(settings.keepScannerFiles),
     includeChanges: settings.includeChanges,
     showUncoveredLines: String(settings.showUncoveredLines),
+    buildScope: settings.buildScope,
+    analyzeTestProjects: settings.analyzeTestProjects,
+    copyRuleDescriptions: String(settings.copyRuleDescriptions),
   };
 }

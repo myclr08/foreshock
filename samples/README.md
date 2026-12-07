@@ -1,7 +1,8 @@
 # Samples
 
 - `SmellSample/`: a small .NET 10 solution (`SmellSample.sln`) with a class library
-  (`src/SmellSample`) and two xUnit test projects that use `coverlet.collector`
+  (`src/SmellSample`), a library it references (`src/SmellSample.Abstractions`, constants only, so
+  the project graph has a dependency to order) and two xUnit test projects that use `coverlet.collector`
   (`tests/SmellSample.Tests`, `tests/SmellSample.Text.Tests`). This is the clean, fully tested
   baseline.
 - `smell-commit/`: files copied over the baseline as a second commit. They add deliberate code

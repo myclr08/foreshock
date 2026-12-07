@@ -13,6 +13,11 @@
 //   FORESHOCK_LIVE_STAGED=1            stages a change and runs all three commands: `end` on the
 //                                      detached snapshot, the repository identical afterwards, the
 //                                      server records the branch HEAD as the revision;
+//   FORESHOCK_LIVE_SCOPE_COMPARE=1     a commit changing one project (then two dependent ones): Analyze
+//                                      Code Smells with foreshock.build.scope "full", then "changed";
+//                                      the issues on the changed projects' files must be equal (keys,
+//                                      rules, lines); timings of both are printed; a final full run
+//                                      on the starting branch restores the server's analysis;
 //   FORESHOCK_LIVE_COVERAGE_COMPARE=1  compares the local new-code coverage with the server's: two
 //                                      main branch analyses, the first set as the project's new code
 //                                      baseline (needs FORESHOCK_SONAR_ADMIN_AUTH=<user>:<password>
@@ -32,6 +37,8 @@ import { findSolutions } from '../../src/core/solution';
 import { SonarClient } from '../../src/core/sonarClient';
 
 const env = process.env;
+/** One run (begin ... results) on the sample takes 5-15 s; anything near this limit is a hang. */
+const RUN_LIMIT_MS = 5 * 60 * 1000;
 const enabled = !!(env.FORESHOCK_SONAR_URL && env.FORESHOCK_SONAR_TOKEN && env.FORESHOCK_SONAR_PROJECT && env.FORESHOCK_SAMPLE_REPO);
 const repo = env.FORESHOCK_SAMPLE_REPO ?? '';
 
@@ -48,6 +55,8 @@ const baseSettings: RunSettings = {
   analysisTimeoutSeconds: 600,
   keepScannerFiles: false,
   includeChanges: 'staged',
+  buildScope: (env.FORESHOCK_BUILD_SCOPE as RunSettings['buildScope']) || 'changed',
+  analyzeTestProjects: 'changed',
 };
 
 interface LiveOptions {
@@ -79,7 +88,9 @@ async function live(kind: RunInput['kind'], options: LiveOptions = {}) {
       allLinesNew: options.allLinesNew,
     },
     { client, runProcess, logger, onOutput: (line) => logger.debug(line) },
-    new AbortController().signal,
+    // A hard limit per run: on timeout the whole process tree (scanner, MSBuild, tests) is killed and
+    // the run fails as cancelled instead of hanging the suite.
+    AbortSignal.timeout(RUN_LIMIT_MS),
   ).catch((error: unknown) => {
     if (env.FORESHOCK_LIVE_VERBOSE) {
       console.log(logger.text);
@@ -201,6 +212,52 @@ describe.skipIf(!enabled)('live SonarQube', () => {
     } finally {
       git('reset', '-q', '--', file);
       fs.writeFileSync(file, original);
+    }
+  });
+
+  it.skipIf(!env.FORESHOCK_LIVE_SCOPE_COMPARE)('a changed-scope run finds the same issues on the changed projects as a full build', async () => {
+    const startBranch = git('symbolic-ref', '--short', 'HEAD');
+    const abstractions = path.join(repo, 'src', 'SmellSample.Abstractions', 'PriceDefaults.cs');
+    const library = path.join(repo, 'src', 'SmellSample', 'TextUtils.cs');
+    const smellyMethod = (name: string) =>
+      `\n    public static int ${name}(int value, int unusedParameter)\n    {\n        int unusedLocal = 42;\n        // TODO: remove this helper\n        if (value > 10) { if (value > 20) { if (value > 30) { return value; } } }\n        return -value;\n    }\n`;
+    const scenarios = [
+      { name: 'one project', changes: [abstractions], projects: ['SmellSample.Abstractions'] },
+      { name: 'two dependent projects', changes: [abstractions, library], projects: ['SmellSample.Abstractions', 'SmellSample'] },
+    ];
+    const issuesIn = (result: { issues: { localPath?: string; key: string; rule: string; line?: number }[] }, folders: string[]) =>
+      result.issues
+        .filter((i) => i.localPath && folders.some((f) => i.localPath!.startsWith(f + path.sep)))
+        .map((i) => `${path.relative(repo, i.localPath!).split(path.sep).join('/')}:${i.line ?? '-'} ${i.rule} ${i.key}`)
+        .sort();
+    try {
+      for (const scenario of scenarios) {
+        const branch = `foreshock-scope-${Date.now()}`;
+        git('switch', '-q', '-c', branch, startBranch);
+        try {
+          scenario.changes.forEach((file, index) => insertBeforeLastBrace(file, smellyMethod(`ScopeHelper${index}`)));
+          git('commit', '-q', '-am', `scope compare: ${scenario.name}`);
+          const settings = { includeChanges: 'committed' as const, baseBranch: startBranch };
+          const { result: full } = await live('smells', { settings: { ...settings, buildScope: 'full' } });
+          const { result: changed, logger } = await live('smells', { settings: { ...settings, buildScope: 'changed' } });
+          expect(changed.buildScope?.scope, logger.text.split('\n').filter((l) => /Build scope|full solution/.test(l)).join('\n')).toBe('changed');
+          expect(changed.buildScope?.projects.map((p) => p.name)).toEqual(scenario.projects);
+          const folders = scenario.projects.map((name) => path.join(repo, 'src', name));
+          const fromFull = issuesIn(full, folders);
+          const fromChanged = issuesIn(changed, folders);
+          const steps = (r: typeof full) => r.steps.map((t) => `${t.step} ${(t.durationMs / 1000).toFixed(1)} s`).join(', ');
+          console.log(`scope/${scenario.name}: full ${(full.durationMs / 1000).toFixed(1)} s (${steps(full)}); changed ${(changed.durationMs / 1000).toFixed(1)} s (${steps(changed)})`);
+          console.log(`scope/${scenario.name}: ${fromFull.length} issues on ${scenario.projects.join(', ')} (full) vs ${fromChanged.length} (changed); whole project ${full.issueTotal} vs ${changed.issueTotal}\n  ${fromChanged.join('\n  ')}`);
+          expect(fromFull.length).toBeGreaterThan(0);
+          expect(fromChanged).toEqual(fromFull);
+        } finally {
+          git('checkout', '-q', '-f', startBranch);
+          git('branch', '-q', '-D', branch);
+        }
+      }
+    } finally {
+      // The changed-scope main analysis closed the issues of files it did not analyze: analyze everything again.
+      await live('smells', { settings: { buildScope: 'full' } });
     }
   });
 

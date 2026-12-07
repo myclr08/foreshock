@@ -6,4 +6,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\SmellSample.Abstractions\SmellSample.Abstractions.csproj" />
+  </ItemGroup>
+
 </Project>

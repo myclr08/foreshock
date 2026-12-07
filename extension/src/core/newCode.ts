@@ -208,3 +208,46 @@ export async function computeNewCode(repo: string, mergeBase: string, mode: Incl
   }
   return { mergeBase, mode, files };
 }
+
+/** One file of the pull request (any type), for the build scope. */
+export interface ChangedFile {
+  /** Absolute path below the repository root. */
+  path: string;
+  /** Repository-relative path with forward slashes, as git prints it. */
+  relativePath: string;
+  /** Deleted (or the old name of a rename): the path no longer exists. */
+  deleted: boolean;
+}
+
+/**
+ * Every file the pull request changes, of any type, with the same file set the snapshot uses
+ * (`committed`: merge base vs HEAD; `staged`: vs the index; `all`: vs the working tree plus untracked,
+ * not ignored files). Renames are listed as a deletion of the old path and an addition of the new one.
+ */
+export async function changedFiles(repo: string, mergeBase: string, mode: IncludeChanges, run: GitRunner = runGit): Promise<ChangedFile[]> {
+  const fixed = ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-renames', '--ignore-submodules', '--name-status', '-z'];
+  const range = mode === 'committed' ? [mergeBase, 'HEAD'] : mode === 'staged' ? ['--cached', mergeBase] : [mergeBase];
+  const diff = await run([...fixed, ...range, '--'], repo);
+  if (diff.code !== 0) {
+    throw new Error(`git diff --name-status failed: ${diff.stderr.trim()}`);
+  }
+  const files = new Map<string, ChangedFile>();
+  const add = (relativePath: string, deleted: boolean) => {
+    const absolute = path.join(repo, ...relativePath.split('/'));
+    files.set(pathKey(absolute), { path: absolute, relativePath, deleted });
+  };
+  const entries = parseNulList(diff.stdout);
+  for (let i = 0; i + 1 < entries.length; i += 2) {
+    add(entries[i + 1], entries[i].startsWith('D'));
+  }
+  if (mode === 'all') {
+    const untracked = await run(['ls-files', '--others', '--exclude-standard', '-z'], repo);
+    if (untracked.code !== 0) {
+      throw new Error(`git ls-files failed: ${untracked.stderr.trim()}`);
+    }
+    for (const relativePath of parseNulList(untracked.stdout)) {
+      add(relativePath, false);
+    }
+  }
+  return [...files.values()].sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+}

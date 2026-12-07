@@ -42,5 +42,15 @@
   "config.includeChanges.staged": "Dal commit'leri artı **stage edilmiş** değişiklikler (`git add`). Stage edilmemiş düzenlemeler ve izlenmeyen dosyalar çalışmadan önce listelenir.",
   "config.includeChanges.committed": "Yalnız dal commit'leri (snapshot yok): önce değişikliklerinizi commit edin.",
   "config.includeChanges.all": "Dal commit'leri artı commit edilmemiş her değişiklik ve yok sayılmayan her izlenmeyen dosya.",
-  "config.coverage.showUncoveredLines": "`Testleri Çalıştır ve Coverage'ı Kontrol Et (yerel)` sonrasında kapsanmayan ve kısmen kapsanan yeni satırları Sorunlar panelinde listele (bilgi kayıtları)."
+  "config.coverage.showUncoveredLines": "`Testleri Çalıştır ve Coverage'ı Kontrol Et (yerel)` sonrasında kapsanmayan ve kısmen kapsanan yeni satırları Sorunlar panelinde listele (bilgi kayıtları).",
+  "command.copySmells": "Code Smell'leri Kopyala",
+  "command.copyFileSmells": "Code Smell'leri Kopyala",
+  "command.copyIssue": "Kopyala",
+  "config.build.scope": "`Analyze Code Smells` ve `Full Analysis`ın hangi projeleri Sonar analizörleriyle derleyeceği. Pull request analizi yalnız değişen koddaki sorunları raporladığı için varsayılan olarak yalnız değişen dosyaları içeren projeler analizörlerle derlenir; önce normal bir derleme (analizörsüz) diğer tüm projeleri günceller. Herkesin bağlı olduğu bir dosya değiştiyse (`Directory.Build.props`, `.editorconfig`, solution, ...) ya da değişen bir dosya bir projeye eşlenemiyorsa Foreshock tüm solution'ı analizörlerle derler (çıktı ve görünüm nedenini söyler).",
+  "config.build.scope.changed": "Normal artımlı derleme, ardından yalnız değişen dosyaları olan projeler analizörlerle (`BuildProjectReferences=false`, önce bağımlılıklar).",
+  "config.build.scope.full": "Tüm solution analizörlerle (`--no-incremental`), Foreshock 0.3'teki gibi.",
+  "config.analyzeTestProjects": "Yalnız değişen projeler derlenirken değişen test projelerinin analiz edilip edilmeyeceği. Bir test projesi, test ettiği kod değişti diye analiz edilmez.",
+  "config.analyzeTestProjects.changed": "Kendi dosyaları değişen test projesini analiz et: teste özgü kurallar quality gate'te CI'daki gibi sayılır.",
+  "config.analyzeTestProjects.never": "Test projelerini hiç analiz etme (daha hızlı; değişen test kodundaki sorunlar gösterilmez).",
+  "config.copy.includeRuleDescription": "`Code Smell'leri Kopyala` her kuralın açıklamasını ve nasıl düzeltileceğini de ekler (oturum başına bir kez sunucudan okunur)."
 }

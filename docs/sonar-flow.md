@@ -620,6 +620,49 @@ main branch analyses (Community has no pull request analysis):
 The server is local and the sample is tiny. On a company server, CE queueing and network time
 dominate. Treat these numbers as overhead floors.
 
+## 12a. Changed-projects build and the PR cache (verified (CB 26.2), Foreshock 0.4)
+
+- **A traversal project builds instrumented projects.** After `begin`, `dotnet build
+  .sonarqube/foreshock/changed-projects.proj --no-restore` (an `MSBuild` task per layer,
+  `BuildInParallel`, `BuildProjectReferences=false`) ran from the solution folder: the scanner's
+  ImportBefore targets were loaded for each listed project (they locate `.sonarqube` through
+  `$(MSBuildStartupDirectory)`), `CoreCompile` ran for each of them with the `Build` target (not
+  `Rebuild`: `begin` rewrote `SonarLint.xml`), and each got `.sonarqube/out/<n>/ProjectInfo.xml`
+  with `sonar.cs.roslyn.reportFilePaths` -> an existing `Issues.json`. Referenced projects were not
+  rebuilt and got no project info; `end` accepted the partial set.
+- **Same issues as a full build.** Scratch copy of the sample (with `SmellSample.Abstractions`
+  referenced by `SmellSample`), one commit adding a method with smells to one project, then to two
+  dependent ones; Analyze Code Smells (main branch analyses) with `foreshock.build.scope` `full`,
+  then `changed`: the issues on the changed projects' files were identical, keys included (5 issues
+  on `SmellSample.Abstractions`; 17 on `SmellSample.Abstractions` + `SmellSample`).
+  On a main-branch analysis the files of projects that were not built disappear from the analysis
+  (their issues are closed); the next full run restores them. A pull request analysis only reports
+  changed files, so this does not apply there.
+- **Timings.** Sample (5 projects): build with analyzers 1.5–1.6 s vs prebuild 0.8 s + changed
+  build 0.6–0.9 s; `end` 1.9 s vs 1.6–1.7 s (too small to gain). Synthetic solution, 40 class
+  libraries in 4 layers, 600 files, one file of a layer-1 project changed: whole run 21.5 s
+  (build 5.1 s, `end` 7.5 s) vs 10.5 s (prebuild 2.1 s, changed build 0.9 s, `end` 1.9 s) after a
+  commit, 21.4 s vs 9.9 s for a staged edit; the issues on the changed project were identical
+  (208, keys included).
+- **Incremental PR analysis cache in `begin`.** With pull request parameters, `begin` downloads the
+  base branch's cache even on Community (`end` then fails, section 10): `Downloading cache.
+  Project key: foreshock-sample, branch: master.` / `Incremental PR analysis: 7 files out of 7 are
+  unchanged.` with `/d:sonar.pullrequest.cache.basePath=<repository root>`; the same result without
+  the property when the solution folder is the repository root, where `/d:sonar.verbose=true` shows
+  `Using cache base path: <solution folder>`. With a cache from different content: `0 files out of
+  15 are unchanged.` The other messages (from the scanner 12.1 resources): `Cache data is empty. A
+  full analysis will be performed.`, `Cannot determine project base path. Incremental PR analysis is
+  disabled.`, `Incremental PR analysis: Base branch parameter was not provided.`, `Incremental PR
+  analysis: an error occurred while retrieving the cache entries! ...`. Not verifiable here: the
+  analyzers actually skipping unchanged files in a pull request analysis, and the cache keys of a CI
+  analysis on Azure Pipelines (scanner 12.1 has a resource message for using the Azure DevOps
+  sources directory as the project base directory, so the repository root is assumed).
+- **coverlet and `const decimal`.** A `public const decimal X = 0.2m;` compiles to a static
+  constructor; coverlet reports a sequence point for it (line of the declaration, 0 hits) while the
+  server counted no line to cover in that file. The local coverage check counts it (one uncovered
+  line too many). The sample avoids `decimal` constants; real code with them can make the local
+  figure slightly lower than the server's (not fixed in 0.4).
+
 ## 13. Gotchas
 
 1. **`begin` ignores `SONAR_TOKEN`, `end` honours it.** A leftover `SONAR_TOKEN` in the

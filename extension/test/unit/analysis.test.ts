@@ -25,6 +25,8 @@ const settings = (over: Partial<RunSettings> = {}): RunSettings => ({
   analysisTimeoutSeconds: 5,
   keepScannerFiles: false,
   includeChanges: 'staged',
+  buildScope: 'changed',
+  analyzeTestProjects: 'changed',
   ...over,
 });
 
@@ -109,7 +111,7 @@ describe('runAnalysis', () => {
     expect(steps).toEqual(['server', 'git', 'tools', 'begin', 'build', 'end', 'wait', 'results']);
     const scanner = procs.calls.filter((c) => c.args.includes('sonarscanner'));
     expect(scanner.map((c) => c.args)).toEqual([
-      ['sonarscanner', 'begin', '/k:foreshock-sample', '/d:sonar.host.url=https://sonar.example.com', '/d:sonar.pullrequest.key=foreshock-feature-smells', '/d:sonar.pullrequest.branch=feature/smells', '/d:sonar.pullrequest.base=master', `/d:sonar.scm.revision=${git(dir, 'rev-parse', 'HEAD')}`],
+      ['sonarscanner', 'begin', '/k:foreshock-sample', '/d:sonar.host.url=https://sonar.example.com', '/d:sonar.pullrequest.key=foreshock-feature-smells', '/d:sonar.pullrequest.branch=feature/smells', '/d:sonar.pullrequest.base=master', `/d:sonar.scm.revision=${git(dir, 'rev-parse', 'HEAD')}`, `/d:sonar.pullrequest.cache.basePath=${dir}`],
       ['sonarscanner', 'end'],
     ]);
     expect(scanner[0].env?.SONAR_TOKEN).toBeUndefined();
@@ -456,5 +458,116 @@ describe('resolveIssuePaths', () => {
       (f) => files.has(f),
     );
     expect(resolved.map((i) => i.localPath)).toEqual([path.resolve('/repo/src/A.cs'), path.resolve('/sln/B.cs'), undefined]);
+  });
+});
+
+describe('build scope: only the changed projects get the analyzers', () => {
+  const traversalOf = (o: RunOptions) => o.args.find((a) => a.endsWith('changed-projects.proj'));
+  /** The branch changes PriceCalculator.cs (committed); the traversal build writes the scanner's project info when `analyze` is set. */
+  function changedScopeProcesses(options: { analyze?: boolean; prebuild?: { exitCode: number; output: string } } = {}): FakeProcesses {
+    const base = processes();
+    return new FakeProcesses()
+      .on(
+        (o) => o.args[0] === 'build' && o.args[1] === solution && !o.args.includes('--no-incremental'),
+        () => options.prebuild ?? { exitCode: 0, output: 'Build succeeded.' },
+      )
+      .on(
+        (o) => !!traversalOf(o),
+        (o) => {
+          if (options.analyze !== false) {
+            const out = path.join(o.cwd, '.sonarqube', 'out', '0');
+            writeFile(path.join(out, 'Issues.json'), '{}');
+            writeFile(
+              path.join(out, 'ProjectInfo.xml'),
+              `<ProjectInfo><FullPath>${path.join(dir, 'src', 'SmellSample', 'SmellSample.csproj')}</FullPath><AnalysisSettings><Property Name="sonar.cs.roslyn.reportFilePaths">${path.join(out, 'Issues.json')}</Property></AnalysisSettings></ProjectInfo>`,
+            );
+          }
+          return { exitCode: 0, output: 'Build succeeded.' };
+        },
+      )
+      .on(has('begin'), (o) => {
+        fs.mkdirSync(path.join(o.cwd, '.sonarqube', 'conf'), { recursive: true });
+        return { exitCode: 0, output: '12:00:01.000  Using cache base path: /repo\n12:00:01.100  Incremental PR analysis: 3 files out of 4 are unchanged.\nPre-processing succeeded.' };
+      })
+      .on(() => true, (o) => base.run(o));
+  }
+
+  beforeEach(() => {
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'sample');
+    git(dir, 'branch', '-f', 'master');
+    writeFile(path.join(dir, 'src', 'SmellSample', 'PriceCalculator.cs'), 'class P { int unused; }\n');
+    writeFile(path.join(dir, 'docs', 'notes.md'), 'notes\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'branch work');
+  });
+
+  it('normal build first, then begin, then the changed project with BuildProjectReferences=false, then end', async () => {
+    const procs = changedScopeProcesses();
+    const { run, logger, steps } = await analyze('smells', server2026(), procs);
+    const result = await run;
+    expect(steps).toEqual(['server', 'git', 'tools', 'prebuild', 'begin', 'build', 'end', 'wait', 'results']);
+    const order = procs.calls.filter((c) => c.args.includes('build') || c.args.includes('begin') || c.args.includes('end')).map((c) => (traversalOf(c) ? 'changed' : c.args.includes('begin') ? 'begin' : c.args.includes('end') ? 'end' : 'normal'));
+    expect(order).toEqual(['normal', 'begin', 'changed', 'end']);
+    const normal = procs.calls.find((c) => c.args[0] === 'build')!;
+    expect(normal.args).toEqual(['build', solution, '--no-restore', '-nologo']);
+    expect(normal.env?.SONARQUBE_SCANNER_PARAMS).toBeUndefined();
+    const changed = procs.calls.find((c) => traversalOf(c))!;
+    expect(changed.args).toEqual(['build', traversalOf(changed), '--no-restore', '-nologo']);
+    expect(JSON.parse(changed.env!.SONARQUBE_SCANNER_PARAMS!)).toEqual({ 'sonar.token': TOKEN });
+    expect(procs.calls.some((c) => c.args.includes('--no-incremental'))).toBe(false);
+    expect(result.buildScope).toMatchObject({ scope: 'changed', totalProjects: 2, projects: [{ name: 'SmellSample', test: false, changedFiles: ['src/SmellSample/PriceCalculator.cs'], layer: 0 }] });
+    expect(result.buildScope?.ignoredFiles).toEqual([{ file: 'docs/notes.md', reason: 'not a build input' }]);
+    expect(result.pullRequestCache).toMatchObject({ status: 'used', unchanged: 3, total: 4, basePath: '/repo' });
+    expect(result.sourceStamps?.['src/SmellSample/PriceCalculator.cs']).toEqual({ sha1: expect.any(String), lines: 2 });
+    expect(logger.text).toContain('Build scope: changed — 1 of 2 projects get the analyzers');
+    expect(logger.text).toContain('Incremental PR analysis (scanner): 3 of 4 files unchanged');
+    expect(logger.text).toMatch(/Timings: server .*prebuild .*build .*; build scope changed \(1 of 2 projects\)/);
+    expect(result.steps.map((s) => s.step)).toContain('prebuild');
+    expect(fs.existsSync(path.join(dir, '.sonarqube'))).toBe(false);
+  });
+
+  it('falls back to the full build when the analyzers did not run for a changed project, or by setting', async () => {
+    const procs = changedScopeProcesses({ analyze: false });
+    const result = await (await analyze('smells', server2026(), procs)).run;
+    expect(result.buildScope).toMatchObject({ scope: 'full', reason: { code: 'notAnalyzed', projects: ['SmellSample'] } });
+    expect(procs.argsOf('--no-incremental')).toEqual([['build', solution, '--no-restore', '--no-incremental', '-nologo']]);
+    expect(result.warnings.some((w) => w.includes('the analyzers did not run for SmellSample'))).toBe(true);
+
+    const bySetting = changedScopeProcesses();
+    const full = await (await analyze('full', server2026(), bySetting, { settings: settings({ buildScope: 'full' }) })).run;
+    expect(full.buildScope).toMatchObject({ scope: 'full', reason: { code: 'setting' } });
+    expect(bySetting.calls.some((c) => traversalOf(c))).toBe(false);
+    expect(bySetting.argsOf('build')[0]).toEqual(['build', solution, '--no-restore', '--no-incremental', '-nologo']);
+  });
+
+  it('a global input changes: full build without the normal build first', async () => {
+    writeFile(path.join(dir, 'Directory.Build.props'), '<Project />');
+    git(dir, 'add', '-A');
+    const procs = changedScopeProcesses();
+    const { run, steps } = await analyze('smells', server2026(), procs);
+    const result = await run;
+    expect(result.buildScope).toMatchObject({ scope: 'full', reason: { code: 'globalInput', file: 'Directory.Build.props' } });
+    expect(steps).not.toContain('prebuild');
+    expect(procs.argsOf('build')).toEqual([['build', solution, '--no-restore', '--no-incremental', '-nologo']]);
+  });
+
+  it('the normal build fails: compiler errors stop the run before begin, other failures fall back', async () => {
+    const broken = changedScopeProcesses({ prebuild: { exitCode: 1, output: 'src/SmellSample/PriceCalculator.cs(1,11): error CS1002: ; expected [x.csproj]' } });
+    await expect((await analyze('smells', server2026(), broken)).run).rejects.toMatchObject({ code: 'buildFailed' });
+    expect(broken.calls.some((c) => c.args.includes('begin'))).toBe(false);
+
+    const odd = changedScopeProcesses({ prebuild: { exitCode: 1, output: 'MSBUILD : error MSB1009: something odd' } });
+    const result = await (await analyze('smells', server2026(), odd)).run;
+    expect(result.buildScope).toMatchObject({ scope: 'full', reason: { code: 'prebuildFailed', exitCode: 1 } });
+    expect(odd.argsOf('--no-incremental')).toHaveLength(1);
+  });
+
+  it('full analysis: tests run --no-build after the changed-projects build', async () => {
+    const procs = changedScopeProcesses();
+    const { run, steps } = await analyze('full', server2026(), procs);
+    await run;
+    expect(steps).toEqual(['server', 'git', 'tools', 'prebuild', 'begin', 'build', 'test', 'end', 'wait', 'results']);
+    expect(procs.argsOf('test')[0]).toEqual(expect.arrayContaining(['test', solution, '--no-build']));
   });
 });

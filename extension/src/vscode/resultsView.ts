@@ -1,6 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { ResolvedIssue, RunKind, RunResultSummary, StepId } from '../core/analysis';
+import type { BuildScopeSummary, ResolvedIssue, RunKind, RunResultSummary, StepId } from '../core/analysis';
+import type { FullBuildReason } from '../core/buildScope';
 import { formatCoverage } from '../core/coverageMetrics';
 import { formatDuration } from '../core/logger';
 import { describeCondition, describeLocalCondition, formatMeasure, severityOf } from '../core/presentation';
@@ -28,6 +29,10 @@ export interface Node {
   resourceUri?: vscode.Uri;
   contextValue?: string;
   id?: string;
+  /** Code smell nodes: the issue (Copy). */
+  issue?: ResolvedIssue;
+  /** File nodes of the code smells: the file's issues (Copy). */
+  issues?: ResolvedIssue[];
 }
 
 export function kindLabel(kind: RunKind): string {
@@ -208,6 +213,74 @@ function localCoverageNode(result: RunResultSummary): Node | undefined {
   };
 }
 
+/** Why the whole solution was built with the analyzers. */
+export function fullBuildReasonLabel(reason: FullBuildReason | undefined): string {
+  switch (reason?.code) {
+    case 'globalInput':
+      return vscode.l10n.t('{0} changed (it applies to every project)', reason.file);
+    case 'unmappedFile':
+      return vscode.l10n.t('{0} belongs to no project of the solution', reason.file);
+    case 'unresolved':
+      return vscode.l10n.t('{0} uses a path Foreshock cannot resolve ({1})', path.basename(reason.project), reason.value);
+    case 'noMergeBase':
+      return vscode.l10n.t('no merge base with the base branch');
+    case 'noProjects':
+      return vscode.l10n.t('no project of the solution owns a changed file');
+    case 'graph':
+      return vscode.l10n.t('the project files could not be read');
+    case 'prebuildFailed':
+      return vscode.l10n.t('the normal build failed');
+    case 'changedBuildFailed':
+      return vscode.l10n.t('the build of the changed projects failed');
+    case 'notAnalyzed':
+      return vscode.l10n.t('the analyzers did not run for {0}', reason.projects.join(', '));
+    default:
+      return vscode.l10n.t('foreshock.build.scope is "full"');
+  }
+}
+
+function buildScopeNode(scope: BuildScopeSummary): Node {
+  if (scope.scope === 'full') {
+    const label = fullBuildReasonLabel(scope.reason);
+    return { label: vscode.l10n.t('Full build: {0}', label), tooltip: label, icon: icon('symbol-namespace') };
+  }
+  const children: Node[] = [
+    ...scope.projects.map((p) => ({
+      label: p.name,
+      description: p.test ? vscode.l10n.t('test project') : undefined,
+      tooltip: p.changedFiles.join('\n'),
+      icon: icon(p.test ? 'beaker' : 'project'),
+    })),
+    ...scope.skippedTests.map((p) => ({
+      label: p.name,
+      description: vscode.l10n.t('not analyzed (foreshock.analyzeTestProjects is "never")'),
+      tooltip: p.changedFiles.join('\n'),
+      icon: icon('circle-slash'),
+    })),
+  ];
+  return {
+    label: vscode.l10n.t('Analyzed {0} of {1} projects (changed)', scope.projects.length, scope.totalProjects),
+    tooltip: vscode.l10n.t('Only projects with changed files were built with the Sonar analyzers; the others were built normally.'),
+    icon: icon('symbol-namespace'),
+    children,
+    expanded: false,
+  };
+}
+
+function cacheNode(last: RunResultSummary): Node | undefined {
+  const cache = last.pullRequestCache;
+  if (!cache) {
+    return undefined;
+  }
+  const label =
+    cache.status === 'used'
+      ? vscode.l10n.t('Incremental PR analysis: {0} of {1} files unchanged', cache.unchanged ?? 0, cache.total ?? 0)
+      : cache.status === 'empty'
+        ? vscode.l10n.t('Incremental PR analysis: the base branch has no cache on the server')
+        : vscode.l10n.t('Incremental PR analysis: not used');
+  return { label, tooltip: cache.lines.join('\n') || undefined, icon: icon('database') };
+}
+
 function summaryNode(state: ViewState): Node | undefined {
   const last = state.last;
   if (!last) {
@@ -232,6 +305,13 @@ function summaryNode(state: ViewState): Node | undefined {
   }
   if (last.coverageTool) {
     children.push({ label: vscode.l10n.t('Coverage tool'), description: last.coverageTool, icon: icon('shield') });
+  }
+  if (last.buildScope) {
+    children.push(buildScopeNode(last.buildScope));
+  }
+  const cache = cacheNode(last);
+  if (cache) {
+    children.push(cache);
   }
   for (const warning of last.warnings) {
     children.push({ label: warning, tooltip: warning, icon: icon('warning', 'list.warningForeground') });
@@ -332,6 +412,7 @@ function issueNode(issue: ResolvedIssue, last: RunResultSummary): Node {
     icon: severity.rank >= 4 ? icon('warning', 'list.errorForeground') : severity.rank >= 3 ? icon('warning', 'list.warningForeground') : icon('info'),
     command,
     contextValue: 'issue',
+    issue,
   };
 }
 
@@ -357,6 +438,8 @@ function smellsNode(state: ViewState): Node | undefined {
       icon: issues[0].localPath ? undefined : icon('file'),
       children: issues.map((issue) => issueNode(issue, last)),
       expanded: true,
+      contextValue: 'smellFile',
+      issues,
     }));
   const description = last.issuesTruncated ? vscode.l10n.t('{0} (showing {1})', last.issueTotal, last.issues.length) : String(last.issueTotal);
   return {

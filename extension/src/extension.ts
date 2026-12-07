@@ -1,8 +1,10 @@
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { runAnalysis, type ResolvedIssue, type RunKind, type RunResultSummary } from './core/analysis';
 import type { CoveragePolicy } from './core/localCoverage';
+import { formatSmells, ruleDescriptionText } from './core/copySmells';
 import { environmentHeader, LogBuffer, redactLog } from './core/diagnosticLog';
 import { ForeshockError, isForeshockError } from './core/errors';
 import { repositoryRoot } from './core/git';
@@ -51,6 +53,8 @@ class Controller implements vscode.Disposable {
   private readonly identifiers = new Set<string>();
   /** Coverage threshold and exclusions per server and project, read once per session. */
   private readonly policies = new Map<string, CoveragePolicy>();
+  /** Plain-text rule descriptions per server and rule, read once per session (null: none or unreadable). */
+  private readonly ruleDescriptions = new Map<string, string | null>();
   readonly logger: Logger;
   readonly connection: ConnectionStore;
   private readonly disposables: vscode.Disposable[] = [];
@@ -105,6 +109,7 @@ class Controller implements vscode.Disposable {
     this.statusBar.update(this.viewState);
     void vscode.commands.executeCommand('setContext', 'foreshock.running', !!this.viewState.running);
     void vscode.commands.executeCommand('setContext', 'foreshock.hasResult', !!this.viewState.last);
+    void vscode.commands.executeCommand('setContext', 'foreshock.hasSmells', (this.viewState.last?.issues.length ?? 0) > 0);
   }
 
   private persist(): void {
@@ -537,6 +542,68 @@ class Controller implements vscode.Disposable {
     }
   }
 
+  /**
+   * Copies code smells as Markdown for an AI assistant: all of the last run, one file's (file node)
+   * or one (issue node).
+   */
+  async copySmells(target?: Node): Promise<void> {
+    const last = this.viewState.last;
+    const issues = target?.issue ? [target.issue] : (target?.issues ?? last?.issues ?? []);
+    if (!last || issues.length === 0) {
+      void vscode.window.showInformationMessage(vscode.l10n.t('There are no code smells to copy. Run Analyze Code Smells first.'));
+      return;
+    }
+    const settings = readSettings(this.workspaceFolder()?.uri);
+    let descriptions: Map<string, string> | undefined;
+    if (settings.copyRuleDescriptions) {
+      descriptions = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Reading the rule descriptions…') }, () =>
+        this.readRuleDescriptions(last.serverUrl, [...new Set(issues.map((i) => i.rule))]),
+      );
+    }
+    const text = formatSmells(issues, {
+      branch: last.pullRequest.branch,
+      base: last.pullRequest.base,
+      mode: last.server.mode,
+      repository: last.repository,
+      total: target ? undefined : last.issueTotal,
+      stamps: last.sourceStamps,
+      ruleDescriptions: descriptions,
+      readFile: (file) => {
+        try {
+          return fs.readFileSync(file, 'utf8');
+        } catch {
+          return undefined;
+        }
+      },
+    });
+    await vscode.env.clipboard.writeText(text);
+    this.logger.info(`Copied ${issues.length} code smell(s) (${text.length} characters${descriptions ? `, ${descriptions.size} rule description(s)` : ''}).`);
+    void vscode.window.showInformationMessage(issues.length === 1 ? vscode.l10n.t('Copied 1 code smell.') : vscode.l10n.t('Copied {0} code smells.', issues.length));
+  }
+
+  /** `api/rules/show` per rule, cached for the session; failures are logged and leave the rule out. */
+  private async readRuleDescriptions(serverUrl: string, rules: string[]): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const connection = await this.connection.get();
+    const client = connection && connection.serverUrl === serverUrl ? this.connection.client(connection) : undefined;
+    for (const rule of rules) {
+      const key = `${serverUrl}|${rule}`;
+      if (!this.ruleDescriptions.has(key) && client) {
+        try {
+          const details = await client.ruleDetails(rule);
+          this.ruleDescriptions.set(key, ruleDescriptionText(details.sections, details.htmlDesc) ?? null);
+        } catch (error) {
+          this.logger.warn(`Rule description of ${rule} could not be read: ${(error as Error).message}`);
+        }
+      }
+      const text = this.ruleDescriptions.get(key);
+      if (text) {
+        result.set(rule, text);
+      }
+    }
+    return result;
+  }
+
   async installScanner(): Promise<void> {
     const settings = readSettings();
     const args = ['tool', 'install', '--global', 'dotnet-sonarscanner'];
@@ -675,6 +742,9 @@ export function activate(context: vscode.ExtensionContext): ForeshockApi {
     vscode.commands.registerCommand('foreshock.showOutput', () => channel.show(true)),
     vscode.commands.registerCommand('foreshock.copyDiagnosticLog', () => controller.copyDiagnosticLog()),
     vscode.commands.registerCommand('foreshock.openIssue', (issue: ResolvedIssue) => controller.openIssue(issue)),
+    vscode.commands.registerCommand('foreshock.copySmells', () => controller.copySmells()),
+    vscode.commands.registerCommand('foreshock.copyFileSmells', (node?: Node) => controller.copySmells(node?.issues ? node : undefined)),
+    vscode.commands.registerCommand('foreshock.copyIssue', (node?: Node) => controller.copySmells(node?.issue ? node : undefined)),
   );
 
   void controller.recoverSnapshots((vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath));

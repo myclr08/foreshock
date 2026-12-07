@@ -117,6 +117,9 @@ export async function run(): Promise<void> {
       'foreshock.showOutput',
       'foreshock.copyDiagnosticLog',
       'foreshock.openIssue',
+      'foreshock.copySmells',
+      'foreshock.copyFileSmells',
+      'foreshock.copyIssue',
     ]) {
       assert.ok(commands.includes(id), id);
     }
@@ -166,6 +169,23 @@ export async function run(): Promise<void> {
       await vscode.commands.executeCommand(issue.command!.command, ...(issue.command!.arguments ?? []));
       const editor = vscode.window.activeTextEditor;
       assert.ok(editor?.document.uri.fsPath.endsWith('PriceCalculator.cs'));
+    });
+
+    await step('Copy Code Smells: all, one file, one issue, as Markdown for an AI assistant', async () => {
+      await vscode.commands.executeCommand('foreshock.copySmells');
+      const all = await vscode.env.clipboard.readText();
+      assert.match(all, /^Fix these SonarQube code smells \(branch feature\/smells vs master, 7 issues in \d+ files?\):/);
+      assert.ok(all.includes('## src/SmellSample/PriceCalculator.cs'), all);
+      assert.match(all, /\d+\. Line 18 — csharpsquid:S2325 \(Low, Maintainability\)\n {3}Make 'Subtotal' a static method\./);
+      assert.ok(all.includes('```csharp'), all);
+      const smells = api.tree().find((n) => n.label === 'Code Smells')!;
+      const fileNode = smells.children![0];
+      assert.strictEqual(fileNode.contextValue, 'smellFile');
+      await vscode.commands.executeCommand('foreshock.copyFileSmells', fileNode);
+      const one = await vscode.env.clipboard.readText();
+      assert.ok(one.includes(`${fileNode.issues!.length} issue`), one);
+      await vscode.commands.executeCommand('foreshock.copyIssue', fileNode.children![0]);
+      assert.match(await vscode.env.clipboard.readText(), /\(branch feature\/smells vs master, 1 issue in 1 file\):/);
     });
 
     await step('Run Tests & Check Coverage (local): no scanner, the figure against the gate threshold, files and lines', async () => {

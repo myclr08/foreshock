@@ -42,5 +42,15 @@
   "config.includeChanges.staged": "Branch commits plus **staged** changes (`git add`). Unstaged edits and untracked files are listed before the run.",
   "config.includeChanges.committed": "Branch commits only (no snapshot): commit your changes first.",
   "config.includeChanges.all": "Branch commits plus every uncommitted change and untracked, not ignored file.",
-  "config.coverage.showUncoveredLines": "After `Run Tests & Check Coverage (local)`, list uncovered and partly covered new lines in the Problems panel (information entries)."
+  "config.coverage.showUncoveredLines": "After `Run Tests & Check Coverage (local)`, list uncovered and partly covered new lines in the Problems panel (information entries).",
+  "command.copySmells": "Copy Code Smells",
+  "command.copyFileSmells": "Copy Code Smells",
+  "command.copyIssue": "Copy",
+  "config.build.scope": "Which projects `Analyze Code Smells` and `Full Analysis` build with the Sonar analyzers. A pull request analysis only reports issues on changed code, so by default only the projects that own changed files get the analyzers; a normal build (no analyzers) brings every other project up to date first. Foreshock builds the whole solution with the analyzers when a file every project depends on changed (`Directory.Build.props`, `.editorconfig`, the solution, ...) or a changed file cannot be mapped to a project (the output and the view say why).",
+  "config.build.scope.changed": "Normal incremental build, then only the projects with changed files with the analyzers (`BuildProjectReferences=false`, dependencies first).",
+  "config.build.scope.full": "The whole solution with the analyzers (`--no-incremental`), as in Foreshock 0.3.",
+  "config.analyzeTestProjects": "Whether changed test projects are analyzed when only the changed projects are built. Test projects are never analyzed just because code they test changed.",
+  "config.analyzeTestProjects.changed": "Analyze a test project when its own files changed: its test-specific rules count for the quality gate like on CI.",
+  "config.analyzeTestProjects.never": "Never analyze test projects (faster; issues in changed test code are not shown).",
+  "config.copy.includeRuleDescription": "`Copy Code Smells` also appends each rule's description and how to fix it (read from the server once per session)."
 }

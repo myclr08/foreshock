@@ -41,14 +41,13 @@ Command Palette under *Foreshock*):
 
 | Button | Command | What runs | What you see |
 |---|---|---|---|
-| Magnifier | **Analyze Code Smells** | scanner `begin` → `dotnet build --no-restore` → `end` → wait for the server | the **code smells** of the pull request (no tests, no quality gate) |
+| Magnifier | **Analyze Code Smells** | normal `dotnet build --no-restore` → scanner `begin` → **only the changed projects** built with the analyzers → `end` → wait for the server ([Build scope](#build-scope)) | the **code smells** of the pull request (no tests, no quality gate) |
 | Beaker | **Run Tests & Check Coverage (local)** | `dotnet build --no-restore` (normal, incremental) → `dotnet test --no-build` with coverlet → computed **on your machine**; no scanner, **nothing is sent** | **new-code coverage** with SonarQube's formula against the threshold of your quality gate: *78.3% — required ≥ 85.0% — FAILED (12 more lines to cover)*, lines and conditions to cover, test counts, files with their uncovered new lines |
-| Double arrow (run all) | **Full Analysis (Code Smells + Coverage + Quality Gate)** | scanner `begin` → build → `dotnet test` with coverage → `end` → wait for the server | everything: code smells, the **quality gate** with every condition (actual vs required), coverage measures, test counts |
+| Double arrow (run all) | **Full Analysis (Code Smells + Coverage + Quality Gate)** | like Analyze Code Smells, plus `dotnet test --no-build` with coverage before `end` | everything: code smells, the **quality gate** with every condition (actual vs required), coverage measures, test counts |
 
-- **The coverage check is the fast one.** It skips the scanner (whose build recompiles everything
-  with the Sonar analyzers), the upload and the server's processing. Analyze Code Smells and Full
-  Analysis both need the scanner build, so the full run takes about as long as the code smells run
-  plus the tests.
+- **The coverage check is the fast one.** It skips the scanner, the upload and the server's
+  processing. Analyze Code Smells and Full Analysis both need the scanner, so the full run takes
+  about as long as the code smells run plus the tests.
 - **The local figure is SonarQube's formula, not the server's own result.** It uses the same
   inputs: the lines your pull request changes (from git, like the scanner), coverlet's OpenCover
   reports (the format SonarQube reads), the gate's coverage conditions and the project's exclusions
@@ -61,10 +60,14 @@ Command Palette under *Foreshock*):
   server's coverage of that pull request is gone: the gate of your last Full Analysis stays in the
   view, marked **stale**. The local coverage check changes nothing on the server.
 
+When there are code smells, a fourth button (**Copy Code Smells**) copies them for an AI
+assistant ([Copy code smells](#copy-code-smells)).
+
 Results:
 
 - **The Foreshock view**: last run (branch, base, pull request key, server, duration, tests,
-  warnings); **New-code coverage** (local check), or **Quality Gate** and **Code Smells** grouped
+  *Analyzed 3 of 212 projects (changed)* or *Full build: <reason>*, the incremental PR analysis
+  cache, warnings); **New-code coverage** (local check), or **Quality Gate** and **Code Smells** grouped
   by file (rule, severity, message; click to open the file at the line); **Open in SonarQube**.
 - **Problems panel**: one entry per code smell, source `Foreshock`; the rule links to the issue on
   the server. With `foreshock.coverage.showUncoveredLines`, the local check also lists uncovered and
@@ -76,6 +79,96 @@ Results:
 
 Only one run at a time; **Cancel** stops the whole process tree (on Windows with
 `taskkill /T /F`). Unsaved files are saved first.
+
+## Build scope
+
+A pull request analysis reports issues on **changed code only**, so the Sonar analyzers only need
+to run on the projects that contain changed files. With `foreshock.build.scope` = `changed` (the
+default), Analyze Code Smells and Full Analysis:
+
+1. run a **normal incremental build** of the solution (`dotnet build --no-restore`, no scanner, no
+   analyzers): every project the changed ones reference gets current outputs; this is quick when
+   little changed;
+2. run scanner `begin`;
+3. build **only the projects that own changed files** with the analyzers, with
+   `BuildProjectReferences=false`, the ones a changed project depends on first, independent ones in
+   parallel (one MSBuild call on a generated project in `.sonarqube/`);
+4. run `end`.
+
+The changed files are the ones that count as your pull request
+([What counts as your change](#what-counts-as-your-change)): deleted and renamed files included.
+Foreshock reads the project files to map them (SDK default globs, `Compile Include/Remove`, linked
+files, imported `.props`, properties from `Directory.Build.props`). Files no project builds and that
+cannot change a build (documentation, CI files, images, scripts) are ignored; files of projects
+outside the solution too.
+
+**Test projects** are analyzed only when **their own** files changed: their test rules (for example
+"tests should have assertions") count in the gate's *new issues*, like on CI. A test project is never
+analyzed just because code it tests changed. `foreshock.analyzeTestProjects` = `never` leaves changed
+test projects out (faster; issues in changed test code are then not shown).
+
+**Full Analysis** runs the tests with `--no-build` on these outputs (all test projects were built
+by the normal build). Coverage still reaches the server for your changed files, because they belong
+to analyzed projects; coverage of files outside them is not imported, and a pull request only
+evaluates coverage on new code anyway.
+
+Foreshock builds **the whole solution** with the analyzers (the 0.3 behaviour) and says why in the
+view and the output when:
+
+- a file that applies to every project changed: `Directory.Build.props/targets/rsp`,
+  `Directory.Packages.props`, `global.json`, `NuGet.config`, an `.editorconfig` or `.globalconfig`,
+  the solution;
+- a changed file belongs to no project and might matter to a build (for example a `.cs` file no
+  project includes, a shared `.props` nobody imports, a `stylecop.json`);
+- a project uses a path Foreshock cannot resolve without MSBuild (a property function or an unknown
+  property in a `Compile Include`, an `Import`, or a `ProjectReference` of a changed project);
+- the normal build fails for another reason than a compiler error (compiler errors stop the run),
+  the build of the changed projects fails, or the analyzers did not run for a changed project;
+- nothing to analyze is left (for example only test files changed with `analyzeTestProjects` =
+  `never`), or there is no merge base;
+- `foreshock.build.scope` is `full`.
+
+On a 40-project test solution (600 files, one file changed), Analyze Code Smells took **10.5 s
+instead of 21.5 s** (normal build 2.1 s + changed project 0.9 s instead of a 5.1 s analyzer build;
+`end` 1.9 s instead of 7.5 s), with the same issues on the changed project. Larger solutions gain
+more. The one thing a partial build cannot see: **duplications** between a changed file and a file
+of a project that was not analyzed (the scanner only compares the files it indexed), so
+`new_duplicated_lines_density` can come out lower than on CI; `full` checks it exactly.
+
+**Incremental PR analysis.** Independently, SonarScanner for .NET downloads the base branch's
+analysis cache from the server in `begin` and the analyzers skip files that did not change since
+then. This needs CI to analyze the base branch (any recent CI analysis of the main branch uploads the
+cache). The cache keys are relative paths; Foreshock passes `sonar.pullrequest.cache.basePath` = the
+repository root, which matches Azure Pipelines (its sources directory). If your CI runs the scanner
+from another folder, set the same folder in `foreshock.scannerProperties`. The view shows what the
+scanner reported (*Incremental PR analysis: 40 of 68 files unchanged*).
+
+## Copy code smells
+
+**Copy Code Smells** (view title, Command Palette), **Copy Code Smells** on a file in the view
+(right click, or the inline button) and **Copy** on a single issue put Markdown on the clipboard,
+ready to paste into an AI assistant:
+
+````
+Fix these SonarQube code smells (branch feature/x vs master, 3 issues in 2 files):
+
+## src/Orders/PriceCalculator.cs
+
+1. Lines 42-45 — csharpsquid:S3776 (High, Maintainability)
+   Refactor this method to reduce its Cognitive Complexity from 22 to the 15 allowed.
+   Rule: Cognitive Complexity of methods should not be too high
+   ```csharp
+   42 | public decimal Calculate(Order order, Customer customer)
+   43 | {
+   ...
+   ```
+````
+
+Files are repository-relative and sorted, issues by line; the severity follows the server's mode
+(MQR impacts or Standard Experience severities); the source lines are read from the file on disk now
+(at most 15 per issue). When the file changed since the analysis, the text says so (lines may have
+moved). `foreshock.copy.includeRuleDescription` appends each rule's description and how to fix it
+(read from the server once per session). The text is English whatever the VS Code language.
 
 ## What counts as your change
 
@@ -190,6 +283,9 @@ names and your user name, so you can share it outside your company.
 | `foreshock.baseBranch` | `master` | `sonar.pullrequest.base`; must exist locally or as `origin/<name>`. |
 | `foreshock.pullRequestKey` | | Empty: `foreshock-<branch>` (never collides with CI's numeric keys). |
 | `foreshock.includeChanges` | `staged` | `staged`, `committed` or `all` ([What counts as your change](#what-counts-as-your-change)). |
+| `foreshock.build.scope` | `changed` | `changed`: only projects with changed files get the analyzers; `full`: the whole solution ([Build scope](#build-scope)). |
+| `foreshock.analyzeTestProjects` | `changed` | `changed`: a test project is analyzed when its own files changed; `never`. |
+| `foreshock.copy.includeRuleDescription` | `false` | Copy Code Smells also appends the rule descriptions. |
 | `foreshock.solution` | | `.sln`/`.slnx` to build; empty: the only one, or asked once. |
 | `foreshock.dotnetPath` | `dotnet` | The dotnet executable. |
 | `foreshock.scannerPath` | | Scanner folder, `SonarScanner.MSBuild.dll` or `.exe` when it is not a dotnet tool. |
@@ -200,7 +296,7 @@ names and your user name, so you can share it outside your company.
 | `foreshock.scannerProperties` | `{}` | Extra `/d:` analysis properties (`sonar.exclusions`, ...); the local check honours the exclusions too. |
 | `foreshock.tokenTransport` | `environment` | `environment` (`SONARQUBE_SCANNER_PARAMS`) or `argument` (`/d:sonar.token=`, masked). |
 | `foreshock.analysisTimeoutSeconds` | `600` | How long to wait for the server to process the analysis. |
-| `foreshock.keepScannerFiles` | `false` | Keep `.sonarqube/` after a run (it instruments later builds while it exists). |
+| `foreshock.keepScannerFiles` | `false` | Keep `.sonarqube/` after a run (it instruments later builds while it exists; the changed scope removes it before its normal build). |
 
 ## Limits
 
@@ -216,6 +312,8 @@ names and your user name, so you can share it outside your company.
   warning for the Foreshock pull request (it does not exist there).
 - Test projects on Microsoft.Testing.Platform need a coverage tool that supports it.
 - At most 1000 code smells are listed (the total is shown).
+- With the changed build scope, duplications against files of projects that were not analyzed are
+  not detected ([Build scope](#build-scope)).
 
 ## Privacy
 

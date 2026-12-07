@@ -1,4 +1,4 @@
-# Foreshock design (v0.3)
+# Foreshock design (v0.4)
 
 Verified server facts live in [sonar-flow.md](sonar-flow.md); where this document and that one
 disagree, sonar-flow.md wins and this document is out of date.
@@ -10,9 +10,13 @@ buttons (view title, Command Palette, welcome view):
 
 | Command | ID | Kind | What runs | What is shown |
 |---|---|---|---|---|
-| **Analyze Code Smells** | `foreshock.analyzeChanges` | `smells` | begin → build `--no-restore --no-incremental` → end → wait | open code smells of the pull request; no gate (it would fail on coverage only) |
+| **Analyze Code Smells** | `foreshock.analyzeChanges` | `smells` | normal build → begin → changed projects with the analyzers (section 13) → end → wait | open code smells of the pull request; no gate (it would fail on coverage only) |
 | **Run Tests & Check Coverage (local)** | `foreshock.runTestsAndCheckGate` | `coverage` | build `--no-restore` (incremental, no scanner) → `dotnet test --no-build` with coverlet → local computation | new-code coverage with the server's formula vs the gate's coverage conditions, measures, test counts, files with uncovered new lines |
-| **Full Analysis (Code Smells + Coverage + Quality Gate)** | `foreshock.fullAnalysis` | `full` | begin → build → `dotnet test` with coverage → end → wait | code smells, the full gate (every condition, actual vs required), coverage measures, test counts |
+| **Full Analysis (Code Smells + Coverage + Quality Gate)** | `foreshock.fullAnalysis` | `full` | normal build → begin → changed projects → `dotnet test --no-build` with coverage → end → wait | code smells, the full gate (every condition, actual vs required), coverage measures, test counts |
+
+**Copy Code Smells** (`foreshock.copySmells`, view title and Command Palette; `foreshock.copyFileSmells`
+and `foreshock.copyIssue` in the context menus of file and issue nodes) puts the code smells on the
+clipboard as Markdown for an AI assistant (section 14).
 
 The first two IDs are those of 0.1/0.2 (users have keybindings); only their titles changed. The URL
 and a personal token are entered once. Primary target: SonarQube Server **Enterprise 2026.1** on
@@ -26,9 +30,13 @@ hotspots, issue transitions.
 
 ```
 src/core/       pure Node modules, no vscode import (enforced by ESLint), unit-tested
-  analysis.ts     the run: preflight -> [begin] -> build -> [test] -> [snapshot, end, restore, wait] -> results
+  analysis.ts     the run: preflight -> [prebuild] -> [begin] -> build -> [test] -> [snapshot, end, restore, wait] -> results
+  buildScope.ts   build scope plan (changed projects, layers, full-build reasons), traversal project,
+                  scanner project info check, incremental PR cache messages
+  projectGraph.ts static MSBuild reading: solution graph, properties, items, file ownership
+  copySmells.ts   Copy Code Smells Markdown, rule description HTML -> text, content stamps
   snapshot.ts     temporary snapshot commit around `end`, recovery marker (section 11)
-  newCode.ts      new lines of the pull request from git (merge base, diff -U0, untracked files)
+  newCode.ts      new lines of the pull request from git (merge base, diff -U0, untracked files); changed files of any type
   openCover.ts    coverlet OpenCover reports -> line hits and branch points, exact merge
   coverageMetrics.ts the formula, server rounding, "N more to cover"
   localCoverage.ts policy (gate conditions, exclusions), lines of code, the local computation, verdict
@@ -60,8 +68,9 @@ src/extension.ts controller: one run at a time, progress, cancellation, persiste
 | 1 | server | all | `api/server/version`, `api/system/status`, `api/navigation/global` (edition), mode, `api/authentication/validate`. `coverage`: instead the policy (section 12) unless cached; the edition is not checked | unreachable, certificate, not UP, < 9.9, bad token, Community (scanner runs) |
 | 2 | git | all | git version, repo root, branch (`symbolic-ref`), base ref, merge base, files that will not count (section 11), stale local base branch, shallow clone; snapshot blockers; full HEAD sha; `api/components/show` (scanner runs) | git missing, not a repo, detached HEAD, base missing |
 | 3 | tools | all | `dotnet tool list` (local, global) or `foreshock.scannerPath`; Java (scanner runs); coverage decision (`coverage`: coverlet required) | dotnet / scanner / Java missing, no coverlet |
+| 3a | prebuild | smells, full (changed scope) | `dotnet build <sln> --no-restore -nologo [buildArguments]` without the scanner environment; a leftover `.sonarqube` is removed first | NETSDK1004, compiler errors (`error CS/BC/FS`); other failures: full build |
 | 4 | begin | smells, full | `dotnet sonarscanner begin /k: /d:sonar.host.url= /d:sonar.pullrequest.key/branch/base /d:sonar.scm.revision=<HEAD> [coverage paths] [extra properties]` | scanner output classification |
-| 5 | build | all | `dotnet build <sln> --no-restore --no-incremental -nologo [buildArguments]`; `coverage`: without `--no-incremental` and without the scanner environment | NETSDK1004 -> "run dotnet restore once"; compiler errors |
+| 5 | build | all | changed scope: `dotnet build .sonarqube/foreshock/changed-projects.proj --no-restore -nologo [buildArguments]` (section 13); full scope: `dotnet build <sln> --no-restore --no-incremental -nologo [buildArguments]`; `coverage`: without `--no-incremental` and without the scanner environment | NETSDK1004 -> "run dotnet restore once"; compiler errors |
 | 6 | test | coverage, full | `dotnet test <sln> --no-build --nologo --logger trx --results-directory <dir> [--configuration] --collect "XPlat Code Coverage;Format=opencover" [testArguments]` (dotnet-coverage: wrapped in `dotnet coverage collect`, full only). `<dir>` = `.sonarqube/foreshock-tests` (scanner) or a temporary folder (local, deleted after the run) | no tests ran |
 | 7 | end | smells, full | snapshot (section 11), `dotnet sonarscanner end`, restore HEAD (always), `report-task.txt` -> `ceTaskId` | Execute Analysis, Community, Java, certificate |
 | 8 | wait | smells, full | poll `api/ce/task?id=` (1 s, x1.5, max 5 s) until SUCCESS/FAILED/CANCELED or `foreshock.analysisTimeoutSeconds` | FAILED (server message), timeout |
@@ -69,7 +78,8 @@ src/extension.ts controller: one run at a time, progress, cancellation, persiste
 
 All steps run in the solution folder (`begin`, build and `end` must share it). Pull request key:
 `foreshock.pullRequestKey` or `foreshock-<sanitized branch>`, never numeric, so it does not collide
-with CI's real pull requests. The scanner folder `.sonarqube` is deleted after every scanner run
+with CI's real pull requests. `begin` also gets `sonar.pullrequest.cache.basePath=<repository root>`
+(section 13; `foreshock.scannerProperties` can override it). The scanner folder `.sonarqube` is deleted after every scanner run
 (`foreshock.keepScannerFiles` keeps it): while it exists, normal builds in that folder stay
 instrumented; the local check warns when it finds one. Failing tests do not stop the run (coverage
 is still sent or computed); a test command that ran no test does. Test projects run in parallel
@@ -283,3 +293,134 @@ its executable lines from the C# analyzer as uncovered; coverlet never sees it: 
 projects without coverlet (warned), another coverage tool in the team's pipeline, project-level
 inclusions (`sonar.inclusions`) and module-specific exclusions (not read), and the lines-of-code
 count of the small-change rule (an approximation of the server's `ncloc`).
+
+## 13. Build scope (`foreshock.build.scope`, `foreshock.analyzeTestProjects`)
+
+A pull request analysis reports only issues on changed lines, and an analyzer issue belongs to a
+file of the compiled project. So only projects that own changed files need the analyzers; the others
+only need current outputs for the changed ones to compile against.
+
+**Plan** (`buildScope.ts`, after the tools step). Changed files: `changedFiles()` with the effective
+`includeChanges` (`committed`: merge base vs HEAD, `staged`: vs the index, `all`: vs the working
+tree plus untracked files), every file type, `--no-renames` so a rename is a deletion plus an
+addition. For each file, in order:
+
+1. a global input (`Directory.Build.props/targets/rsp`, `Directory.Packages.props`,
+   `Directory.Solution.*`, `global.json`, `NuGet.config`, `.editorconfig`, `*.globalconfig`,
+   `*.sln/.slnx/.slnf`, at any depth) -> full build;
+2. its owners (`projectGraph.ts` `owns`): the project file itself, an explicitly imported file,
+   a `Compile Include` match (linked files), a file below the project folder (not `bin/`, `obj/`;
+   C#/VB/F# files only when default compile items are on and no `Compile Remove` matches, or an
+   explicit include matches), another item's `Include`/`Update` or a `HintPath`;
+3. no owner: ignorable (documentation, CI folders, images, scripts, `bin/`, `obj/`, `.sonarqube/`)
+   or inside the folder of a project that is not in the graph (another solution's project: a full
+   build would not analyze it either) -> left out and logged; anything else -> full build.
+
+The graph is every solution project plus what they reference. Project reading is static, like
+MSBuild's two passes: properties first, in import order (the `Directory.Build.props` files above
+the project, outermost first, the project, the `Directory.Build.targets` files, recursively every
+resolvable explicit `Import`), then items with the final values. Only simple definitions are
+evaluated: a conditional definition is unknown unless it only fills an empty property
+(`'$(X)' == ''`); property functions, item and metadata references are unknown. The chain import
+`$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', ...))` is already covered by reading every
+`Directory.Build.*` above. A `Compile Include` or `Import` that cannot be resolved anywhere, or a
+`ProjectReference` of a changed project or of a project it depends on -> full build. Test projects:
+the test SDK or a test framework package in the project, `IsTestProject`, `MSTest.Sdk`, or a test
+framework package added without condition by an imported file.
+
+Changed test projects are kept (`analyzeTestProjects: changed`) or dropped (`never`); a test project
+never joins because code it tests changed. No project left -> full build. Layers: a project's layer
+is one more than the highest layer of the changed projects it reaches through references (also
+through unchanged projects, since SDK projects reference their transitive references).
+
+**Build.**
+1. `prebuild`: normal incremental `dotnet build <sln> --no-restore` without the scanner (no
+   analyzers, outputs current; cheap when up to date). A leftover `.sonarqube` (with
+   `keepScannerFiles`) is deleted first, or its targets would instrument this build. Missing restore
+   or compiler errors stop the run (the full build would fail the same way); any other failure ->
+   full build.
+2. `begin`.
+3. `build`: one `dotnet build` of a generated traversal project
+   (`.sonarqube/foreshock/changed-projects.proj`, deleted with `.sonarqube`):
+
+   ```xml
+   <Project DefaultTargets="Build">
+     <ItemGroup><ForeshockLayer0 Include="/abs/A.csproj" /> ...</ItemGroup>
+     <Target Name="Build">
+       <MSBuild Projects="@(ForeshockLayer0)" Targets="Build" BuildInParallel="true"
+                Properties="BuildProjectReferences=false;SolutionDir=...;SolutionPath=...;SolutionName=...;SolutionFileName=...;SolutionExt=..." />
+       <MSBuild Projects="@(ForeshockLayer1)" ... />
+     </Target>
+   </Project>
+   ```
+
+   Why this form: one MSBuild process (no per-project start-up), the same `MSBuild` task with
+   `BuildInParallel` the solution metaproject uses (with the CLI's default `-m`), plain absolute
+   paths that work alike on Windows and Linux. Layers run one after the other, so a project never
+   compiles against an output that is being rewritten. Not chosen: a solution filter (`.slnf`)
+   needs the paths exactly as in the solution, cannot contain projects outside it and does not
+   order with `BuildProjectReferences=false`; `-graph` builds every transitive reference; one
+   `dotnet build` per project pays start-up per project. The solution properties are set because a
+   solution build sets them and project files may use `$(SolutionDir)`. The scanner's ImportBefore
+   targets find `.sonarqube` through `$(MSBuildStartupDirectory)` (the solution folder, where every
+   step runs), so the projects are instrumented as in a solution build. `Build`, not `Rebuild`:
+   `begin` rewrites `SonarLint.xml` (an AdditionalFile) so `CoreCompile` runs anyway, and without
+   `Clean` the reference assemblies of the changed projects stay byte-identical (no downstream
+   recompilation in the user's next build).
+4. Check: every changed project has a `.sonarqube/out/<n>/ProjectInfo.xml` whose
+   `sonar.cs|vbnet.roslyn.reportFilePaths` file exists. Otherwise (or when the build failed) ->
+   full build in the same session (duplicate project info folders are handled by `end`).
+5. `end` processes only the analyzed projects' files.
+
+**Full build** = the 0.3 flow (`--no-incremental` on the solution, no prebuild). Reasons
+(`FullBuildReason`): `setting`, `globalInput`, `unmappedFile`, `unresolved`, `noMergeBase`,
+`noProjects`, `graph` (unreadable solution), `prebuildFailed`, `changedBuildFailed`, `notAnalyzed`.
+The view shows *Analyzed N of M projects (changed)* with each project's changed files, or *Full
+build: <reason>*; the output logs the plan, ignored files and every step's duration.
+
+**Full Analysis.** `dotnet test --no-build` runs on the outputs of prebuild + build (all test projects
+were built by the prebuild). Coverage is imported by the scanner for indexed files, which include
+every changed file (they belong to analyzed projects); a pull request only evaluates coverage on new
+code.
+
+**Limits.** Duplications between a changed file and files of projects that were not analyzed are
+not detected (the scanner's CPD only sees indexed files), so `new_duplicated_lines_density` can be
+lower than on CI. On a main branch analysis (dev server only) a partial build makes the server
+close the issues of every file that was not analyzed; a full run restores them.
+
+**Incremental PR analysis cache.** SonarScanner for .NET (5.12+) downloads the target branch's
+analysis cache in `begin` when `sonar.pullrequest.base` is set (`api/analysis_cache/get`), writes
+the unchanged files to `.sonarqube/conf/UnchangedFiles.txt`, and the analyzers skip them for the
+rules that support it. Automatic; it needs the base branch analyzed by a scanner that uploads the
+cache (any recent CI analysis). The keys are paths relative to the cache base path: on Azure
+Pipelines the scanner uses the build's sources directory (the repository root), elsewhere the
+working directory. Foreshock passes `sonar.pullrequest.cache.basePath=<repository root>` and parses
+`begin`'s output (`Using cache base path:` (verbose only), `Downloading cache.`, `Incremental PR
+analysis: N files out of M are unchanged.`, `Cache data is empty`, `... is disabled`, `an error
+occurred while retrieving the cache entries`) into `used` / `empty` / `disabled` / `error` /
+`unknown`. Verified on CB 26.2 that `begin` with pull request parameters and the base path reports
+the reuse (sonar-flow.md 13); the pull request analysis itself needs Developer Edition.
+
+## 14. Copy code smells
+
+`copySmells.ts` (pure, unit-tested), `Controller.copySmells` (clipboard, rule descriptions).
+
+- Header: `Fix these SonarQube code smells (branch <branch> vs <base>, N issues in M files):`, plus
+  the server's total when only the first 1000 were fetched.
+- Files: repository-relative path from the local file (else the server's path), `/` separators,
+  sorted; issues by start line, then column, then rule; numbered across files.
+- Per issue: `Line 42` / `Lines 42-45` (`textRange`) / `File level`, rule key, severity
+  (`severityOf`: MQR impact severity and software quality, or Standard Experience severity and
+  type), the message, `Rule: <name>` (from `additionalFields=rules`; external Roslyn rules often have
+  none), the source lines of the range from the file on disk (CR, LF and CRLF, BOM removed), with
+  line numbers, at most 15 (*N more lines of this range not shown*), in a fence longer than any
+  backtick run, language from the extension.
+- *(file changed since the analysis; lines may have moved)* when the file's SHA-1 or line count
+  differs from the stamp taken right before the analyzed build (changed files; other issue files
+  are stamped at the results step); *(The file was not found locally; no source lines.)*; a line past
+  the end of the file is said so.
+- `foreshock.copy.includeRuleDescription`: `api/rules/show` per rule (Browse), cached per session
+  and server; sections `introduction`, `root_cause` (*Why is this an issue?*), `how_to_fix` (*How to
+  fix it*, per context), `resources` left out; `htmlDesc` for older servers; HTML to plain text.
+  Appended once per rule under `## Rule descriptions`.
+- The text is English (for a model), whatever the UI language; the notification is localized.

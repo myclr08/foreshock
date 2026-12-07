@@ -3,21 +3,24 @@
 Foreshock is a VS Code extension for .NET developers on teams that use SonarQube
 (Developer Edition or higher). Before you open a pull request it offers three buttons:
 
-1. **Analyze Code Smells**: builds your solution **without restore**, sends a **pull request
-   analysis** of your branch (compared with `master`) to your SonarQube server and lists the
-   **code smells** it finds;
+1. **Analyze Code Smells**: builds your solution **without restore** (the Sonar analyzers only
+   on the projects you changed), sends a **pull request analysis** of your branch (compared with
+   `master`) to your SonarQube server and lists the **code smells** it finds, ready to **copy** into
+   an AI assistant;
 2. **Run Tests & Check Coverage (local)**: runs your **unit tests** with coverlet and computes the
    **coverage on new code** on your machine with SonarQube's formula, against the threshold of your
    quality gate; no scanner, nothing sent;
 3. **Full Analysis**: tests, coverage, code smells and the full **quality gate** on the server.
 
 Staged changes count as part of the pull request without a commit (`foreshock.includeChanges`).
+Only projects with changed files are analyzed (`foreshock.build.scope`), which roughly halves the
+code smells run on a mid-sized solution and gains more on large ones.
 You enter the server URL and a personal token once.
 
 **User guide (install from VSIX, connect, the three buttons, settings, requirements, limits):
 [extension/README.md](extension/README.md).**
 
-> Status: preview (0.3.0). Foreshock is not affiliated with SonarSource. SonarQube and
+> Status: preview (0.4.0). Foreshock is not affiliated with SonarSource. SonarQube and
 > SonarScanner are trademarks of SonarSource SA.
 
 ## Quick start
@@ -71,7 +74,12 @@ sample repository, so point `FORESHOCK_SAMPLE_REPO` at a scratch copy:
 snapshot, the repository identical afterwards, the server's revision is the branch HEAD);
 `FORESHOCK_LIVE_COVERAGE_COMPARE=1 FORESHOCK_SONAR_ADMIN_AUTH=<admin>:<password>` checks that the
 local new-code coverage equals the server's for the same changed lines (it sets a specific
-analysis as the new code baseline and unsets it afterwards).
+analysis as the new code baseline and unsets it afterwards); `FORESHOCK_LIVE_SCOPE_COMPARE=1` runs
+Analyze Code Smells with the full and the changed build scope after a commit to one project (then
+two dependent ones) and checks that the issues on the changed projects are the same. Run the live
+suite with a hard limit, for example
+`timeout -k 30 900 node node_modules/vitest/vitest.mjs run --config vitest.live.config.mts`
+(each analysis is also aborted, process tree included, after 5 minutes).
 
 Releases: push a tag `v<version>` (matching `extension/package.json`); the `Release` workflow
 tests, packages and attaches the VSIX to a GitHub release.
