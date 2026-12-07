@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.3.0 (2026-12-07)
+
+- **Three buttons** in the view title, the Command Palette and the welcome view:
+  - **Analyze Code Smells** (`foreshock.analyzeChanges`, magnifier): scanner, build, code smells
+    of the pull request; no tests, no quality gate.
+  - **Run Tests & Check Coverage (local)** (`foreshock.runTestsAndCheckGate`, beaker): no scanner
+    and nothing sent. A normal incremental `dotnet build --no-restore`, one `dotnet test
+    --no-build` with coverlet, then the **coverage on new code computed locally with SonarQube's
+    formula** against the threshold of the project's quality gate (read from the server, cached per
+    session): *78.3% — required ≥ 85.0% — FAILED (12 more lines to cover)*, lines and conditions
+    to cover, test counts, files with their uncovered and partly covered new lines (click to go to
+    the line), the gate and the exclusions used. Server rounding, the small-change rule and
+    `sonar.exclusions` / `sonar.coverage.exclusions` are applied like on the server; verified equal
+    to the server's figures on the sample. Optional Problems panel entries for uncovered new lines
+    (`foreshock.coverage.showUncoveredLines`).
+  - **Full Analysis (Code Smells + Coverage + Quality Gate)** (`foreshock.fullAnalysis`, new):
+    tests with coverage, code smells, the full quality gate and the coverage measures.
+  The command IDs of the first two are unchanged (keybindings keep working); their titles changed.
+- **Staged changes count without a commit** (`foreshock.includeChanges`: `staged` by default,
+  `committed`, `all`). Scanner runs analyze a temporary snapshot commit of the index (or of
+  everything) checked out as a detached HEAD only during `end`; the branch, index, working tree and
+  stash are never touched, HEAD is restored right after (also when `end` fails), and the analysis
+  keeps the real HEAD as `sonar.scm.revision`. A marker in the git folder repairs HEAD after a crash
+  (and asks when HEAD has moved since). Skipped during a merge, rebase, cherry-pick, revert or
+  bisect, or with git older than 2.13. Every git command is in the output.
+- The dirty-tree warning lists only what will not count: unstaged and untracked files in `staged`
+  mode, every uncommitted file in `committed` mode, nothing in `all` mode.
+- **Removed: incremental coverage** (`foreshock.coverage.incremental`, **Run All Tests & Check
+  Quality Gate**, **Clear Coverage Cache**, the `.foreshock/` cache and its lock). Tests run again
+  as one `dotnet test <solution> --no-build` (test projects in parallel). A leftover `.foreshock/`
+  folder can be deleted.
+- git missing: a clear error instead of "not a git repository".
+
 ## 0.2.0 (2026-12-04)
 
 - **Incremental coverage** (`foreshock.coverage.incremental`, on by default): after the first

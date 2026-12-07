@@ -118,15 +118,20 @@ export interface ScannerSettings {
   pullRequest?: PullRequest;
   /** Extra `/d:` properties (foreshock.scannerProperties and the coverage report paths). */
   properties: Record<string, string>;
+  /** The commit the analysis belongs to (`sonar.scm.revision`): the branch's HEAD, not a temporary snapshot. */
+  revision?: string;
 }
 
 /** Properties Foreshock sets itself; foreshock.scannerProperties cannot override them. */
-export const RESERVED_PROPERTIES = ['sonar.host.url', 'sonar.token', 'sonar.login', 'sonar.password', 'sonar.projectKey', 'sonar.pullrequest.key', 'sonar.pullrequest.branch', 'sonar.pullrequest.base', 'sonar.branch.name'];
+export const RESERVED_PROPERTIES = ['sonar.host.url', 'sonar.token', 'sonar.login', 'sonar.password', 'sonar.projectKey', 'sonar.pullrequest.key', 'sonar.pullrequest.branch', 'sonar.pullrequest.base', 'sonar.branch.name', 'sonar.scm.revision'];
 
 export function beginArgs(scanner: ScannerInvocation, settings: ScannerSettings): string[] {
   const args = [...scanner.prefix, 'begin', `/k:${settings.projectKey}`, `/d:sonar.host.url=${settings.serverUrl}`];
   if (settings.pullRequest) {
     args.push(`/d:sonar.pullrequest.key=${settings.pullRequest.key}`, `/d:sonar.pullrequest.branch=${settings.pullRequest.branch}`, `/d:sonar.pullrequest.base=${settings.pullRequest.base}`);
+  }
+  if (settings.revision) {
+    args.push(`/d:sonar.scm.revision=${settings.revision}`);
   }
   for (const [key, value] of Object.entries(settings.properties)) {
     if (!RESERVED_PROPERTIES.includes(key)) {
@@ -195,32 +200,23 @@ export function configurationOf(args: readonly string[]): string | undefined {
   return undefined;
 }
 
-export function buildCommand(dotnetPath: string, solution: string, buildArguments: readonly string[]): Command {
-  // --no-incremental: the scanner forces a recompile anyway (sonar-flow.md 4); this keeps it so.
-  return { command: dotnetPath, args: ['build', solution, '--no-restore', '--no-incremental', '-nologo', ...buildArguments] };
-}
-
-/** One `dotnet test` invocation: a solution or a single test project, with its own results folder. */
-export interface TestTarget {
-  /** Solution or test project file. */
-  path: string;
-  /** Deterministic results folder of this invocation (TRX and coverage files). */
-  resultsDirectory: string;
-  /** Optional VSTest `--filter` expression. */
-  filter?: string;
+/**
+ * `dotnet build --no-restore`. Inside a scanner session `--no-incremental`: the scanner forces a
+ * recompile anyway (sonar-flow.md 4); this keeps it so. Without the scanner (local coverage) a
+ * normal incremental build.
+ */
+export function buildCommand(dotnetPath: string, solution: string, buildArguments: readonly string[], incremental = false): Command {
+  return { command: dotnetPath, args: ['build', solution, '--no-restore', ...(incremental ? [] : ['--no-incremental']), '-nologo', ...buildArguments] };
 }
 
 export interface TestPlan {
-  /** Run in order; all of them run even when one has failing tests. */
-  commands: Command[];
-  /** Scanner properties (for `begin`) that point at the reports these runs write. */
+  command: Command;
+  /** Scanner properties (for `begin`) that point at the reports the run writes. */
   properties: Record<string, string>;
-  /** Where coverage reports are expected (files, or patterns when the tool picks the file names). */
-  coverageReports: string[];
 }
 
 /** Forward slashes: the scanner reads these paths as patterns. */
-export function scannerPath(p: string): string {
+function scannerPath(p: string): string {
   return p.split(path.sep).join('/');
 }
 
@@ -229,84 +225,34 @@ function quoteForCommandString(arg: string): string {
   return /[\s"]/.test(arg) || arg === '' ? `"${arg.replace(/"/g, '\\"')}"` : arg;
 }
 
-const REPORT_PROPERTY: Record<Exclude<CoverageTool, 'none'>, string> = {
-  coverlet: 'sonar.cs.opencover.reportsPaths',
-  'dotnet-coverage': 'sonar.cs.vscoveragexml.reportsPaths',
-};
+/** The coverlet data collector, with OpenCover output (the format SonarQube's C# plugin reads). */
+export const COVERLET_COLLECTOR = 'XPlat Code Coverage;Format=opencover';
 
 /**
- * One `dotnet test` command from its base arguments (`test <path> --no-build --results-directory
- * <dir> [--filter ...]`, as the incremental engine's `dotnetTestArguments` returns them): adds TRX
- * results, the build's configuration (or `--no-build` would look for the default one), the
- * coverage collection and the user's test arguments.
+ * One `dotnet test <solution> --no-build` with TRX results into `resultsDirectory` and the chosen
+ * coverage collection; test projects run in parallel, as `dotnet test` does for a solution. The
+ * build's configuration is repeated, or `--no-build` would look for the default one.
  */
-export function testInvocation(options: { dotnetPath: string; tool: CoverageTool; baseArgs: readonly string[]; buildArguments: readonly string[]; testArguments: readonly string[] }): Command {
-  const dirIndex = options.baseArgs.indexOf('--results-directory');
-  const dir = dirIndex >= 0 ? options.baseArgs[dirIndex + 1] : undefined;
-  const testArgs = [...options.baseArgs, '--nologo', '--logger', 'trx'];
+export function testPlan(options: { dotnetPath: string; solution: string; tool: CoverageTool; resultsDirectory: string; buildArguments: readonly string[]; testArguments: readonly string[] }): TestPlan {
+  const dir = options.resultsDirectory;
+  const testArgs = ['test', options.solution, '--no-build', '--nologo', '--logger', 'trx', '--results-directory', dir];
   const configuration = configurationOf(options.buildArguments);
   if (configuration && !configurationOf(options.testArguments)) {
     testArgs.push('--configuration', configuration);
   }
+  const properties: Record<string, string> = { 'sonar.cs.vstest.reportsPaths': `${scannerPath(dir)}/**/*.trx` };
   if (options.tool === 'coverlet') {
-    testArgs.push('--collect', COVERLET_COLLECTOR, ...options.testArguments);
-    return { command: options.dotnetPath, args: testArgs };
+    properties['sonar.cs.opencover.reportsPaths'] = `${scannerPath(dir)}/**/coverage.opencover.xml`;
+    return { command: { command: options.dotnetPath, args: [...testArgs, '--collect', COVERLET_COLLECTOR, ...options.testArguments] }, properties };
   }
   testArgs.push(...options.testArguments);
-  if (options.tool === 'dotnet-coverage' && dir) {
+  if (options.tool === 'dotnet-coverage') {
+    const output = path.join(dir, 'coverage.xml');
+    properties['sonar.cs.vscoveragexml.reportsPaths'] = scannerPath(output);
     const inner = [options.dotnetPath, ...testArgs].map(quoteForCommandString).join(' ');
-    return { command: options.dotnetPath, args: ['coverage', 'collect', '-f', 'xml', '-o', path.join(dir, 'coverage.xml'), inner] };
+    return { command: { command: options.dotnetPath, args: ['coverage', 'collect', '-f', 'xml', '-o', output, inner] }, properties };
   }
-  return { command: options.dotnetPath, args: testArgs };
-}
-
-/** The coverlet data collector, with OpenCover output. */
-export const COVERLET_COLLECTOR = 'XPlat Code Coverage;Format=opencover';
-
-/**
- * `dotnet test --no-build` with TRX results and the chosen coverage collection, one invocation per
- * target (default: the whole solution in `resultsDirectory`; an explicit empty list runs nothing).
- * `reportPaths` replaces the default coverage report patterns (for callers that know the exact
- * files, for example per-project runs merged elsewhere); `trxPaths` likewise for the TRX patterns.
- */
-export function testPlan(options: {
-  dotnetPath: string;
-  solution: string;
-  tool: CoverageTool;
-  resultsDirectory: string;
-  buildArguments: readonly string[];
-  testArguments: readonly string[];
-  targets?: readonly TestTarget[];
-  reportPaths?: readonly string[];
-  trxPaths?: readonly string[];
-}): TestPlan {
-  const targets = options.targets ?? [{ path: options.solution, resultsDirectory: options.resultsDirectory }];
-  const commands: Command[] = [];
-  const trx: string[] = [];
-  const coverageReports: string[] = [];
-
-  for (const target of targets) {
-    const dir = target.resultsDirectory;
-    const baseArgs = ['test', target.path, '--no-build', '--results-directory', dir, ...(target.filter ? ['--filter', target.filter] : [])];
-    commands.push(testInvocation({ dotnetPath: options.dotnetPath, tool: options.tool, baseArgs, buildArguments: options.buildArguments, testArguments: options.testArguments }));
-    trx.push(`${scannerPath(dir)}/**/*.trx`);
-    if (options.tool === 'coverlet') {
-      coverageReports.push(`${scannerPath(dir)}/**/coverage.opencover.xml`);
-    } else if (options.tool === 'dotnet-coverage') {
-      coverageReports.push(scannerPath(path.join(dir, 'coverage.xml')));
-    }
-  }
-
-  const properties: Record<string, string> = {};
-  const trxPaths = options.trxPaths ? options.trxPaths.map(scannerPath) : trx;
-  if (trxPaths.length > 0) {
-    properties['sonar.cs.vstest.reportsPaths'] = trxPaths.join(',');
-  }
-  const reports = options.reportPaths && options.reportPaths.length > 0 ? options.reportPaths.map(scannerPath) : coverageReports;
-  if (options.tool !== 'none' && reports.length > 0) {
-    properties[REPORT_PROPERTY[options.tool]] = reports.join(',');
-  }
-  return { commands, properties, coverageReports: reports };
+  return { command: { command: options.dotnetPath, args: testArgs }, properties };
 }
 
 /** Is an executable on PATH (`dotnet <name-without-dotnet->` finds `dotnet-<name>` there)? */

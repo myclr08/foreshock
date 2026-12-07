@@ -577,6 +577,34 @@ api/sources/lines?key=<key>:<path>&pullRequest=<prKey>     (internal)
 Alternatively, `api/qualitygates/project_status?analysisId=<task.analysisId>`. That avoids
 needing the PR key at all.
 
+## 11a. Snapshot commits, `sonar.scm.revision`, coverage formula (verified (CB 26.2))
+
+Checked with Foreshock 0.3's live tests (`test/live/live.test.ts`) on a scratch copy of the sample,
+main branch analyses (Community has no pull request analysis):
+
+- **`end` on a detached HEAD works.** With a staged change, HEAD pointed at a temporary commit
+  (`git commit-tree` of the index, parent = the branch HEAD, `git update-ref --no-deref HEAD`) during
+  `end`: `end` exited 0, the task succeeded, and afterwards HEAD, the branch, the index (byte for
+  byte), `git status --porcelain=v2`, `git diff --cached` and the stash were identical.
+- **`/d:sonar.scm.revision=<sha>`** is accepted by `begin` (scanner 12.1) and recorded as the
+  analysis revision: `api/project_analyses/search` returned the branch HEAD, not the snapshot.
+- **Per-line SCM data comes from the checked-out commit**: `api/sources/scm` named the snapshot
+  sha (with the committer's identity and time) for the staged lines.
+- **`/d:sonar.projectVersion=` is rejected by `begin`**: `Please use the parameter prefix '/v:' to
+  define the version of the project instead of injecting this version with the help of the
+  'sonar.projectVersion' property.` (exit 1).
+- **The new-code coverage formula** `(CT + CF + LC) / (2B + EL)` on new lines, computed from
+  coverlet's OpenCover reports (sequence point = line to cover at its start line, branch point =
+  condition at its start line) and git's changed lines, equals the server's measures exactly
+  (`new_coverage` 41.2 = 7/17: 9 lines to cover, 4 uncovered, 8 conditions, 6 uncovered; and
+  `coverage` 76.7 with 29 lines / 14 conditions when every line counts as new). New code was set
+  with `api/new_code_periods/set type=SPECIFIC_ANALYSIS` (project admin) to the analysis just
+  before the commit. The server's `ignoredConditions: true` (fewer than 20 new lines) matched the
+  local small-change rule.
+- **Not verifiable here**: that a staged-only file becomes a pull request *changed file* on a
+  server with pull request analysis (Developer Edition and up). From the engine source (section
+  11) it follows from the HEAD commit's tree; it needs a check on the target server.
+
 ## 12. Timings (verified (CB 26.2), sample, warm machine)
 
 | Step | Analysis 1 | Analysis 2 |

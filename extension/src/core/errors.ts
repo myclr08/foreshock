@@ -34,7 +34,8 @@ export type ErrorCode =
   | 'apiError'
   | 'cancelled'
   | 'busy'
-  | 'cacheLocked';
+  | 'gitMissing'
+  | 'localCoverageUnavailable';
 
 export class ForeshockError extends Error {
   constructor(

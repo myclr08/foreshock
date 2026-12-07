@@ -131,3 +131,12 @@ export function severityOf(issue: SonarIssue, mode: IssueMode | undefined): Seve
   const severity = issue.severity ?? 'MAJOR';
   return { label: severity, rank: RANK[severity] ?? 3, quality: issue.type ? title(issue.type) : undefined };
 }
+
+/** A local coverage verdict condition: name, "78.3%", "≥ 85.0%". */
+export function describeLocalCondition(condition: { metric: string; threshold: number; actualTenths?: number }): { name: string; actual: string; required: string } {
+  return {
+    name: metricName(condition.metric),
+    actual: condition.actualTenths === undefined ? 'n/a' : `${(condition.actualTenths / 10).toFixed(1)}%`,
+    required: `≥ ${formatMeasure(condition.metric, String(condition.threshold))}`,
+  };
+}

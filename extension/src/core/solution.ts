@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { parseSolutionText } from '../incremental/msbuild';
+import { pathKey } from './paths';
 
 const SOLUTION_EXTENSIONS = ['.sln', '.slnx'];
 const SKIPPED_FOLDERS = new Set(['bin', 'obj', 'node_modules', '.git', '.vs', '.vscode', '.idea', 'testresults', 'artifacts', '.sonarqube']);
@@ -85,11 +85,63 @@ export function chooseSolution(workspaceRoot: string, setting: string | undefine
   return { candidates };
 }
 
+const PROJECT_EXTENSIONS = ['.csproj', '.fsproj', '.vbproj'];
+
+function stripXmlComments(text: string): string {
+  return text.replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function decodeXml(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n: string) => String.fromCharCode(parseInt(n, 16)))
+    .replace(/&amp;/g, '&');
+}
+
+/** The value of an XML attribute in the text of a start tag. */
+export function xmlAttribute(attributes: string, name: string): string | undefined {
+  const match = new RegExp(`\\b${name}\\s*=\\s*("([^"]*)"|'([^']*)')`, 'i').exec(attributes);
+  return match ? decodeXml(match[2] ?? match[3] ?? '') : undefined;
+}
+
 /**
- * Project files listed in a `.sln` (`Project(...) = "Name", "path", ...`) or `.slnx`
- * (`<Project Path="..."/>`). One parser for the whole extension: the incremental coverage engine
- * reads the solution the same way.
+ * Project files of a `.sln` (`Project(...) = "Name", "path", ...`) or `.slnx` (`<Project Path="..."/>`,
+ * also inside folders), absolute, in file order, without duplicates. Solution folders and other
+ * entries are skipped; backslashes and slashes both work on every platform.
  */
+export function parseSolutionText(solutionFile: string, text: string): string[] {
+  const dir = path.dirname(path.resolve(solutionFile));
+  const found: string[] = [];
+  const add = (relative: string): void => {
+    const rel = relative.trim().replace(/[\\/]+/g, path.sep);
+    if (!PROJECT_EXTENSIONS.includes(path.extname(rel).toLowerCase())) {
+      return;
+    }
+    const absolute = path.resolve(dir, rel);
+    if (!found.some((f) => pathKey(f) === pathKey(absolute))) {
+      found.push(absolute);
+    }
+  };
+  if (path.extname(solutionFile).toLowerCase() === '.slnx') {
+    for (const match of stripXmlComments(text).matchAll(/<Project\b([^>]*)>/gi)) {
+      const p = xmlAttribute(match[1], 'Path');
+      if (p) {
+        add(p);
+      }
+    }
+  } else {
+    for (const match of text.matchAll(/^\s*Project\("\{[^}]*\}"\)\s*=\s*"[^"]*"\s*,\s*"([^"]*)"/gim)) {
+      add(match[1]);
+    }
+  }
+  return found;
+}
+
+/** Project files listed in a solution (see parseSolutionText); none when it cannot be read. */
 export function solutionProjects(solutionFile: string): string[] {
   let text: string;
   try {
@@ -98,4 +150,25 @@ export function solutionProjects(solutionFile: string): string[] {
     return [];
   }
   return parseSolutionText(solutionFile, text);
+}
+
+const GENERIC_NAMES = new Set(['system', 'microsoft', 'tests', 'test', 'unittests', 'unit', 'integration', 'src', 'app', 'core', 'common', 'shared']);
+
+/**
+ * Names that identify the code (project names and their dot-separated parts), for "Copy for
+ * sharing outside the company". Generic words and names shorter than 3 characters are left out.
+ */
+export function projectNames(projectFiles: readonly string[]): string[] {
+  const names = new Set<string>();
+  const add = (name: string) => {
+    if (name.length >= 3 && !GENERIC_NAMES.has(name.toLowerCase())) {
+      names.add(name);
+    }
+  };
+  for (const file of projectFiles) {
+    const name = path.basename(file, path.extname(file));
+    add(name);
+    name.split('.').forEach(add);
+  }
+  return [...names];
 }

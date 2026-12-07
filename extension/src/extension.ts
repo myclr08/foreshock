@@ -2,20 +2,21 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { runAnalysis, type ResolvedIssue, type RunKind, type RunResultSummary } from './core/analysis';
+import type { CoveragePolicy } from './core/localCoverage';
 import { environmentHeader, LogBuffer, redactLog } from './core/diagnosticLog';
 import { ForeshockError, isForeshockError } from './core/errors';
-import { clearCoverageCache, coverageCacheDirectory, identifyingNames } from './core/incrementalCoverage';
 import { repositoryRoot } from './core/git';
 import { maskingLogger, type Logger } from './core/logger';
 import { describeCondition } from './core/presentation';
 import { dotnetEnvironment, runProcess, type ProcessRunner } from './core/processRunner';
 import { detectProjectKeys, type DetectedKey } from './core/projectKey';
+import { discardMarker, recoverLeftoverSnapshot, type IncludeChanges } from './core/snapshot';
 import { chooseSolution, findSolutions } from './core/solution';
 import type { SonarClient } from './core/sonarClient';
 import { ConnectionStore, type Connection } from './vscode/connection';
 import { SmellDiagnostics } from './vscode/diagnostics';
 import { actionTitle, presentError, stepLabel, type ActionId } from './vscode/messages';
-import { buildTree, kindLabel, ResultsView, testRunDescription, type Node, type ViewState } from './vscode/resultsView';
+import { buildTree, kindLabel, localCoverageDescription, migrateViewState, ResultsView, type Node, type ViewState } from './vscode/resultsView';
 import { describeSettings, readSettings, type Settings } from './vscode/settings';
 import { StatusBar } from './vscode/statusBar';
 
@@ -46,8 +47,10 @@ class Controller implements vscode.Disposable {
   private viewState: ViewState;
   private abort: AbortController | undefined;
   private knownToken: string | undefined;
-  /** Project and test names seen in this session's runs (redacted by "Copy for sharing outside the company"). */
+  /** Project names seen in this session's runs (redacted by "Copy for sharing outside the company"). */
   private readonly identifiers = new Set<string>();
+  /** Coverage threshold and exclusions per server and project, read once per session. */
+  private readonly policies = new Map<string, CoveragePolicy>();
   readonly logger: Logger;
   readonly connection: ConnectionStore;
   private readonly disposables: vscode.Disposable[] = [];
@@ -78,7 +81,7 @@ class Controller implements vscode.Disposable {
     };
     this.logger = maskingLogger(raw, () => [this.knownToken]);
     this.connection = new ConnectionStore(context.secrets, this.logger);
-    this.viewState = context.workspaceState.get<ViewState>(STATE_KEY) ?? {};
+    this.viewState = migrateViewState(context.workspaceState.get<ViewState>(STATE_KEY) ?? {});
     delete this.viewState.running;
     this.disposables.push(
       this.connection,
@@ -239,8 +242,56 @@ class Controller implements vscode.Disposable {
     return key;
   }
 
-  /** `full`: "Run All Tests & Check Quality Gate" (ignores the coverage cache, then refills it). */
-  async run(kind: RunKind, options: { full?: boolean } = {}): Promise<RunResultSummary | undefined> {
+  /**
+   * Repairs HEAD after an analysis that was interrupted while it pointed at a temporary snapshot
+   * (VS Code closed during `end`). Asks before deleting a marker whose HEAD has moved since.
+   */
+  async recoverSnapshots(directories: readonly string[]): Promise<void> {
+    const repositories = new Set<string>();
+    for (const directory of directories) {
+      const repo = await repositoryRoot(directory).catch(() => undefined);
+      if (repo) {
+        repositories.add(repo);
+      }
+    }
+    for (const repo of repositories) {
+      const state = await recoverLeftoverSnapshot(repo, this.logger).catch((error: Error) => {
+        this.logger.warn(`Snapshot check of ${repo} failed: ${error.message}`);
+        return undefined;
+      });
+      if (!state || state.state === 'none' || state.state === 'inUse') {
+        continue;
+      }
+      if (state.state === 'restored') {
+        void vscode.window.showInformationMessage(
+          vscode.l10n.t('An earlier Foreshock analysis was interrupted while HEAD pointed at a temporary snapshot. HEAD is back on {0} ({1}).', (state.marker.originalRef ?? state.marker.originalSha).replace(/^refs\/heads\//, ''), state.marker.originalSha.slice(0, 10)),
+        );
+        continue;
+      }
+      const remove = vscode.l10n.t('Delete Marker');
+      const output = actionTitle('showOutput');
+      const message =
+        state.state === 'unreadable'
+          ? vscode.l10n.t('Foreshock found a snapshot marker it cannot read: {0}. Check that HEAD is where you expect it, then delete the marker.', state.markerFile)
+          : vscode.l10n.t(
+              'An earlier Foreshock analysis was interrupted while HEAD pointed at a temporary snapshot ({0}), and HEAD has moved since (now {1}), so Foreshock changed nothing. Your branch was {2} at {3}. Check your repository, then delete the marker {4}.',
+              state.marker.snapshotSha.slice(0, 10),
+              state.head?.slice(0, 10) ?? '?',
+              (state.marker.originalRef ?? vscode.l10n.t('a detached HEAD')).replace(/^refs\/heads\//, ''),
+              state.marker.originalSha.slice(0, 10),
+              state.markerFile,
+            );
+      const choice = await vscode.window.showWarningMessage(message, remove, output);
+      if (choice === remove) {
+        discardMarker(state.markerFile);
+        this.logger.info(`Snapshot marker ${state.markerFile} deleted by the user.`);
+      } else if (choice === output) {
+        this.channel.show(true);
+      }
+    }
+  }
+
+  async run(kind: RunKind): Promise<RunResultSummary | undefined> {
     if (this.viewState.running) {
       void vscode.window.showInformationMessage(presentError(new ForeshockError('busy', 'busy')).message);
       return undefined;
@@ -265,7 +316,9 @@ class Controller implements vscode.Disposable {
       this.showError(new ForeshockError('noProjectKey', 'No project key.'));
       return undefined;
     }
+    const policyKey = `${connection.serverUrl}|${projectKey}|${JSON.stringify(settings.scannerProperties)}`;
     await vscode.workspace.saveAll(false);
+    await this.recoverSnapshots([path.dirname(solution)]);
 
     const abort = new AbortController();
     this.abort = abort;
@@ -275,20 +328,19 @@ class Controller implements vscode.Disposable {
 
     const extensionVersion = String(this.context.extension.packageJSON.version ?? '?');
     this.logger.info('');
-    const incremental = kind === 'gate' && settings.incrementalCoverage ? { full: options.full === true } : undefined;
-    this.logger.info(`═══ ${kindLabel(kind)} (${kind}${options.full ? ', all tests' : ''}) started ${new Date().toISOString()}`);
+    this.logger.info(`═══ ${kindLabel(kind)} (${kind}) started ${new Date().toISOString()}`);
     this.logger.info(environmentHeader(extensionVersion, vscode.version));
     this.logger.info(`Settings: ${Object.entries(describeSettings(settings)).map(([k, v]) => `${k}=${v}`).join('; ')}`);
     this.logger.info(`Solution: ${solution}`);
 
     try {
       const result = await vscode.window.withProgress(
-        { location: vscode.ProgressLocation.Notification, title: `Foreshock: ${options.full ? vscode.l10n.t('Run All Tests & Check Quality Gate') : kindLabel(kind)}`, cancellable: true },
+        { location: vscode.ProgressLocation.Notification, title: `Foreshock: ${kindLabel(kind)}`, cancellable: true },
         async (progress, token) => {
           token.onCancellationRequested(() => abort.abort());
           let done = 0;
           return runAnalysis(
-            { kind, solution, projectKey, token: connection.token, settings, incremental },
+            { kind, solution, projectKey, token: connection.token, settings, policy: this.policies.get(policyKey) },
             {
               client,
               runProcess: testHooks.runProcess ?? runProcess,
@@ -302,14 +354,14 @@ class Controller implements vscode.Disposable {
               },
               onOutput: (line) => this.logger.info(`  │ ${line}`),
               onIdentifiers: (names) => names.forEach((n) => this.identifiers.add(n)),
-              confirmOutsideFiles: async (files) => {
+              confirmOutsideFiles: async (files, mode: IncludeChanges) => {
                 const proceed = vscode.l10n.t('Continue Anyway');
                 const shown = files.slice(0, 10).join('\n') + (files.length > 10 ? '\n…' : '');
-                const choice = await vscode.window.showWarningMessage(
-                  vscode.l10n.t('{0} changed files are not in any commit of this branch. SonarQube analyzes only committed changes as the pull request: commit them first (no push needed) to include them.', files.length),
-                  { modal: true, detail: shown },
-                  proceed,
-                );
+                const message =
+                  mode === 'staged'
+                    ? vscode.l10n.t('{0} changed files are neither staged nor in a commit of this branch, so they do not count as pull request changes. Stage them (git add) to include them, or set foreshock.includeChanges to "all".', files.length)
+                    : vscode.l10n.t('{0} changed files are not in any commit of this branch. With foreshock.includeChanges set to "committed", only committed changes count as the pull request: commit them first (no push needed) to include them.', files.length);
+                const choice = await vscode.window.showWarningMessage(message, { modal: true, detail: shown }, proceed);
                 return choice === proceed;
               },
             },
@@ -317,7 +369,10 @@ class Controller implements vscode.Disposable {
           );
         },
       );
-      this.accept(result);
+      if (result.local) {
+        this.policies.set(policyKey, result.local.policy);
+      }
+      this.accept(result, settings.showUncoveredLines);
       void this.announce(result);
       return result;
     } catch (error) {
@@ -337,25 +392,32 @@ class Controller implements vscode.Disposable {
       this.abort = undefined;
       delete this.viewState.running;
       this.render();
+      // A HEAD that could not be restored (it moved during the analysis) is reported now.
+      await this.recoverSnapshots([path.dirname(solution)]);
     }
   }
 
-  /** New result: the gate of a test run stays visible, marked stale once Analyze Changes replaces that analysis. */
-  accept(result: RunResultSummary): void {
+  /**
+   * New result: the gate of a Full Analysis stays visible, marked stale once Analyze Code Smells
+   * replaces that analysis on the server. A local coverage run changes nothing on the server.
+   */
+  accept(result: RunResultSummary, showUncoveredLines = false): void {
     const sameAnalysis = (other: RunResultSummary | undefined) => !!other && other.projectKey === result.projectKey && other.pullRequest.key === result.pullRequest.key && other.serverUrl === result.serverUrl;
-    if (result.kind === 'gate') {
+    if (result.kind === 'full') {
       this.viewState.lastGate = result;
       this.viewState.gateStale = false;
-    } else if (sameAnalysis(this.viewState.lastGate)) {
-      this.viewState.gateStale = true;
-    } else {
-      delete this.viewState.lastGate;
-      delete this.viewState.gateStale;
+    } else if (result.kind === 'smells') {
+      if (sameAnalysis(this.viewState.lastGate)) {
+        this.viewState.gateStale = true;
+      } else {
+        delete this.viewState.lastGate;
+        delete this.viewState.gateStale;
+      }
     }
     this.viewState.last = result;
     delete this.viewState.lastError;
     this.persist();
-    this.diagnostics.update(result, (key) => `${result.serverUrl}/project/issues?id=${encodeURIComponent(result.projectKey)}&pullRequest=${encodeURIComponent(result.pullRequest.key)}&open=${encodeURIComponent(key)}`);
+    this.diagnostics.update(result, (key) => `${result.serverUrl}/project/issues?id=${encodeURIComponent(result.projectKey)}&pullRequest=${encodeURIComponent(result.pullRequest.key)}&open=${encodeURIComponent(key)}`, showUncoveredLines);
     this.render();
   }
 
@@ -363,10 +425,12 @@ class Controller implements vscode.Disposable {
     const open = vscode.l10n.t('Open in SonarQube');
     const show = vscode.l10n.t('Show Results');
     const smells = result.issueTotal === 0 ? vscode.l10n.t('no code smells on your changes') : vscode.l10n.t('{0} code smells on your changes', result.issueTotal);
-    const testRun = testRunDescription(result);
-    const tests = testRun ? ` ${vscode.l10n.t('Tests: {0}.', testRun)}` : '';
+    const tests = result.tests ? ` ${vscode.l10n.t('Tests: {0} passed, {1} failed, {2} skipped.', result.tests.passed, result.tests.failed, result.tests.skipped)}` : '';
     let choice: string | undefined;
-    if (result.kind === 'gate' && result.gate) {
+    if (result.kind === 'coverage' && result.local) {
+      const text = `${vscode.l10n.t('New-code coverage (local): {0}', localCoverageDescription(result) ?? '')}.${tests}`;
+      choice = result.local.verdict.status === 'failed' ? await vscode.window.showWarningMessage(text, show) : await vscode.window.showInformationMessage(text, show);
+    } else if (result.kind === 'full' && result.gate) {
       const failed = result.gate.conditions.filter((c) => c.status === 'ERROR').map((c) => {
         const view = describeCondition(c);
         return `${view.name} ${view.actual} (${view.required})`;
@@ -519,9 +583,9 @@ class Controller implements vscode.Disposable {
             projectKey: last?.projectKey ?? settings.projectKey,
             pullRequestKey: last?.pullRequest.key,
             branches: last ? [last.pullRequest.branch] : [],
-            paths: [...folders, ...(last ? [path.dirname(last.solution), last.repository, coverageCacheDirectory(last.solution)] : []), os.homedir()],
+            paths: [...folders, ...(last ? [path.dirname(last.solution), last.repository] : []), os.homedir(), os.tmpdir()],
             userName: safeUserName(),
-            names: [...this.identifiers, ...[this.viewState.last, this.viewState.lastGate].flatMap((r) => (r ? identifyingNames([], r.incremental) : []))],
+            names: [...this.identifiers],
           }
         : undefined;
     const header = environmentHeader(String(this.context.extension.packageJSON.version ?? '?'), vscode.version, {
@@ -555,35 +619,6 @@ class Controller implements vscode.Disposable {
     const folder = this.workspaceFolder();
     if (folder) {
       await this.resolveSolution(folder, readSettings(folder.uri), true);
-    }
-  }
-
-  async clearCoverageCache(): Promise<void> {
-    if (this.viewState.running) {
-      void vscode.window.showInformationMessage(presentError(new ForeshockError('busy', 'busy')).message);
-      return;
-    }
-    const folder = this.workspaceFolder();
-    if (!folder) {
-      return;
-    }
-    const solution = await this.resolveSolution(folder, readSettings(folder.uri));
-    if (!solution) {
-      return;
-    }
-    try {
-      const cleared = clearCoverageCache(solution);
-      this.logger.info(cleared ? `Coverage cache cleared: ${coverageCacheDirectory(solution)}.` : `No coverage cache at ${coverageCacheDirectory(solution)}.`);
-      void vscode.window.showInformationMessage(
-        cleared ? vscode.l10n.t('Coverage cache cleared: the next test run runs every test.') : vscode.l10n.t('There is no coverage cache for this solution.'),
-      );
-    } catch (error) {
-      this.logger.error(`Clearing the coverage cache failed: ${(error as Error).message}`);
-      if (isForeshockError(error)) {
-        this.showError(error);
-      } else {
-        void vscode.window.showErrorMessage(vscode.l10n.t('Could not clear the coverage cache: {0}', (error as Error).message));
-      }
     }
   }
 
@@ -630,9 +665,8 @@ export function activate(context: vscode.ExtensionContext): ForeshockApi {
     }),
     vscode.commands.registerCommand('foreshock.disconnect', () => controller.disconnect()),
     vscode.commands.registerCommand('foreshock.analyzeChanges', () => controller.run('smells')),
-    vscode.commands.registerCommand('foreshock.runTestsAndCheckGate', () => controller.run('gate')),
-    vscode.commands.registerCommand('foreshock.runAllTestsAndCheckGate', () => controller.run('gate', { full: true })),
-    vscode.commands.registerCommand('foreshock.clearCoverageCache', () => controller.clearCoverageCache()),
+    vscode.commands.registerCommand('foreshock.runTestsAndCheckGate', () => controller.run('coverage')),
+    vscode.commands.registerCommand('foreshock.fullAnalysis', () => controller.run('full')),
     vscode.commands.registerCommand('foreshock.cancel', () => controller.cancel()),
     vscode.commands.registerCommand('foreshock.selectProject', () => controller.selectProject()),
     vscode.commands.registerCommand('foreshock.selectSolution', () => controller.selectSolution()),
@@ -642,6 +676,8 @@ export function activate(context: vscode.ExtensionContext): ForeshockApi {
     vscode.commands.registerCommand('foreshock.copyDiagnosticLog', () => controller.copyDiagnosticLog()),
     vscode.commands.registerCommand('foreshock.openIssue', (issue: ResolvedIssue) => controller.openIssue(issue)),
   );
+
+  void controller.recoverSnapshots((vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath));
 
   return {
     state: () => controller.state,

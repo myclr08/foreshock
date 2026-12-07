@@ -40,18 +40,18 @@ describe('diagnostic log', () => {
     expect(copied).toContain('<path-1>');
   });
 
-  it('replaces project and test names, dots counting as word boundaries', () => {
+  it('replaces project names, dots counting as word boundaries', () => {
     const text = [
-      'Coverage plan: Acme.Billing.Tests: run new tests only. Only new tests were added (Acme.Billing.Tests.InvoiceTests.RoundsDown). Filter: FullyQualifiedName~Acme.Billing.Tests.InvoiceTests.RoundsDown',
-      'Test file deleted, renamed or moved: tests/Acme.Billing.Tests/InvoiceTests.cs.',
+      '  │ Acme.Billing -> /w/src/Acme.Billing/bin/Debug/net8.0/Acme.Billing.dll',
+      '  │ Passed!  - Failed: 0, Passed: 5, Skipped: 0, Total: 5, Duration: 1 s - Acme.Billing.Tests.dll (net8.0)',
+      '  src/Acme.Billing/Invoice.cs: uncovered 12,13; partly covered -',
       'Removed <path-1>; see <server>.',
     ].join('\n');
-    const copied = redactLog(text, { secrets: [], identifying: { names: ['Acme', 'Acme.Billing.Tests', 'InvoiceTests', 'RoundsDown', 'Acme.Billing.Tests.InvoiceTests.RoundsDown', 'server', 'path'] } });
-    for (const secret of ['Acme', 'InvoiceTests', 'RoundsDown']) {
+    const copied = redactLog(text, { secrets: [], identifying: { names: ['Acme', 'Acme.Billing', 'Billing', 'Acme.Billing.Tests', 'server', 'path'] } });
+    for (const secret of ['Acme', 'Billing']) {
       expect(copied).not.toContain(secret);
     }
-    expect(copied).toContain('Coverage plan: <name-');
-    expect(copied).toContain('FullyQualifiedName~<name-1>');
+    expect(copied).toContain('<name-1>.dll (net8.0)');
     expect(copied).toContain('Removed <path-1>; see <server>.');
   });
 

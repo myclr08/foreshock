@@ -21,6 +21,11 @@ describe('coverage tool', () => {
     expect(isTestProject('x', '<Project Sdk="MSTest.Sdk/3.6.0"></Project>')).toBe(true);
     expect(isTestProject('x', csproj([], '<PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup>'))).toBe(true);
     expect(isTestProject('x', csproj(['Newtonsoft.Json']))).toBe(false);
+    expect(isTestProject('x', csproj(['xunit.v3']))).toBe(true);
+    expect(isTestProject('x', csproj(['TUnit']))).toBe(true);
+    expect(isTestProject('x', csproj(['xunit.assert']))).toBe(false);
+    expect(isTestProject('x', '<Project Sdk="Microsoft.NET.Sdk"><!-- <PackageReference Include="xunit" /> --></Project>')).toBe(false);
+    expect(isTestProject('x', "<Project><ItemGroup><PackageReference Version='3.0' Include='MSTest.TestFramework' /></ItemGroup></Project>")).toBe(true);
   });
 
   it('auto: coverlet when referenced (also through Directory.Build.props), else dotnet-coverage, else none', async () => {

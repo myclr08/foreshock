@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { stepLabel } from './messages';
-import { testRunDescription, type ViewState } from './resultsView';
+import { formatCoverage } from '../core/coverageMetrics';
+import { localCoverageDescription, type ViewState } from './resultsView';
 
 /** Status bar item: running step (click cancels), or the last result (click opens the view). */
 export class StatusBar implements vscode.Disposable {
@@ -31,22 +32,36 @@ export class StatusBar implements vscode.Disposable {
       background = 'statusBarItem.errorBackground';
       command = 'foreshock.showOutput';
       tooltip = state.lastError.message;
+    } else if (state.last?.kind === 'coverage' && state.last.local) {
+      const local = state.last.local;
+      const status = local.verdict.status;
+      const figure = formatCoverage(local.counts);
+      const label =
+        status === 'failed'
+          ? vscode.l10n.t('Coverage failed')
+          : status === 'passed'
+            ? vscode.l10n.t('Coverage passed')
+            : status === 'ignored'
+              ? vscode.l10n.t('Coverage ignored (small change)')
+              : vscode.l10n.t('Coverage');
+      text = `${status === 'failed' ? '$(error)' : status === 'passed' || status === 'ignored' ? '$(pass)' : '$(info)'} ${label} · ${figure}`;
+      background = status === 'failed' ? 'statusBarItem.errorBackground' : undefined;
+      command = 'workbench.view.extension.foreshock';
+      tooltip = `${vscode.l10n.t('Foreshock: last result. Click to open the view.')}\n${vscode.l10n.t('New-code coverage (local): {0}', localCoverageDescription(state.last) ?? figure)}`;
     } else if (state.last) {
       const smells = state.last.issueTotal;
       const smellText = smells === 0 ? vscode.l10n.t('no code smells') : vscode.l10n.t('{0} code smells', smells);
-      const gate = state.last.kind === 'gate' ? state.last.gate : undefined;
-      const testRun = state.last.kind === 'gate' ? testRunDescription(state.last) : undefined;
+      const gate = state.last.kind === 'full' ? state.last.gate : undefined;
       if (gate) {
         const passed = gate.status === 'OK';
-        const incremental = state.last.incremental?.mode === 'incremental' ? ` · ${vscode.l10n.t('incremental')}` : '';
-        text = `${passed ? '$(pass)' : '$(error)'} ${passed ? vscode.l10n.t('Gate passed') : vscode.l10n.t('Gate failed')} · ${smellText}${incremental}`;
+        text = `${passed ? '$(pass)' : '$(error)'} ${passed ? vscode.l10n.t('Gate passed') : vscode.l10n.t('Gate failed')} · ${smellText}`;
         background = passed ? undefined : 'statusBarItem.errorBackground';
       } else {
         text = `${smells === 0 ? '$(check)' : '$(warning)'} ${smellText}`;
         background = smells > 0 ? 'statusBarItem.warningBackground' : undefined;
       }
       command = 'workbench.view.extension.foreshock';
-      tooltip = vscode.l10n.t('Foreshock: last result. Click to open the view.') + (testRun ? `\n${vscode.l10n.t('Tests: {0}.', testRun)}` : '');
+      tooltip = vscode.l10n.t('Foreshock: last result. Click to open the view.');
     } else {
       text = '$(shield) Foreshock';
       command = 'workbench.view.extension.foreshock';

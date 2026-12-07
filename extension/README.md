@@ -7,17 +7,9 @@
 **See what SonarQube will say about your pull request before you open it.**
 
 Foreshock is for .NET teams that use **SonarQube Server Developer Edition or higher**. From VS Code
-it:
-
-1. **Analyze Changes (Code Smells)**: builds your solution **without restore**, sends a SonarQube
-   **pull request analysis** of your branch (compared with `master`) and lists the **code smells**
-   of your changes.
-2. **Run Tests & Check Quality Gate**: also runs your **unit tests** with coverage, sends the
-   coverage with the analysis and shows whether the **quality gate** passes, condition by
-   condition (for example *Coverage on New Code 62.5%, required ≥ 80.0%*). After the first run
-   only what changed runs again (see [Incremental coverage](#incremental-coverage)).
-
-You enter the server URL and a personal token **once**.
+it shows the **code smells** of your branch, checks its **coverage on new code** against your
+quality gate, or runs the **full pull request analysis** with the quality gate. You enter the server
+URL and a personal token **once**.
 
 ## Install
 
@@ -42,91 +34,126 @@ Azure Pipelines `SonarQubePrepare` task (`projectKey:`) or a `sonarscanner begin
 CI files; otherwise Foreshock asks once per solution and lets you search the server.
 **Foreshock: Select SonarQube Project** changes it.
 
-## Use
+## The three buttons
 
-Open the **Foreshock** view in the activity bar and click one of the two buttons, or run the
-commands from the Command Palette.
+Open the **Foreshock** view in the activity bar. Its title bar has three buttons (also in the
+Command Palette under *Foreshock*):
 
-- **Analyze Changes (Code Smells)**: `begin` → `dotnet build --no-restore` → `end` → wait for the
-  server → code smells.
-- **Run Tests & Check Quality Gate**: `begin` → build → `dotnet test --no-build` with coverage →
-  `end` → wait → quality gate, coverage numbers and code smells.
+| Button | Command | What runs | What you see |
+|---|---|---|---|
+| Magnifier | **Analyze Code Smells** | scanner `begin` → `dotnet build --no-restore` → `end` → wait for the server | the **code smells** of the pull request (no tests, no quality gate) |
+| Beaker | **Run Tests & Check Coverage (local)** | `dotnet build --no-restore` (normal, incremental) → `dotnet test --no-build` with coverlet → computed **on your machine**; no scanner, **nothing is sent** | **new-code coverage** with SonarQube's formula against the threshold of your quality gate: *78.3% — required ≥ 85.0% — FAILED (12 more lines to cover)*, lines and conditions to cover, test counts, files with their uncovered new lines |
+| Double arrow (run all) | **Full Analysis (Code Smells + Coverage + Quality Gate)** | scanner `begin` → build → `dotnet test` with coverage → `end` → wait for the server | everything: code smells, the **quality gate** with every condition (actual vs required), coverage measures, test counts |
+
+- **The coverage check is the fast one.** It skips the scanner (whose build recompiles everything
+  with the Sonar analyzers), the upload and the server's processing. Analyze Code Smells and Full
+  Analysis both need the scanner build, so the full run takes about as long as the code smells run
+  plus the tests.
+- **The local figure is SonarQube's formula, not the server's own result.** It uses the same
+  inputs: the lines your pull request changes (from git, like the scanner), coverlet's OpenCover
+  reports (the format SonarQube reads), the gate's coverage conditions and the project's exclusions
+  read from the server. On the reference sample it matched the server exactly (see
+  [Local coverage](#local-coverage)). Run **Full Analysis** for the server's own verdict before you
+  rely on it.
+- **The two scanner buttons share one analysis on the server.** Both analyze the same pull request
+  (`foreshock-<branch>`), so the later run replaces the earlier one. Analyze Code Smells sends no
+  coverage, so it never shows a quality gate (it would fail on coverage only), and after it the
+  server's coverage of that pull request is gone: the gate of your last Full Analysis stays in the
+  view, marked **stale**. The local coverage check changes nothing on the server.
 
 Results:
 
-- **The Foreshock view**: last run (branch, base, pull request key, server, duration, tests),
-  **Quality Gate** (every condition with actual and required value), **Code Smells** grouped by
-  file (rule, severity, message; click to open the file at the line), **Open in SonarQube**.
+- **The Foreshock view**: last run (branch, base, pull request key, server, duration, tests,
+  warnings); **New-code coverage** (local check), or **Quality Gate** and **Code Smells** grouped
+  by file (rule, severity, message; click to open the file at the line); **Open in SonarQube**.
 - **Problems panel**: one entry per code smell, source `Foreshock`; the rule links to the issue on
-  the server. Cleared when a new run starts.
-- **Status bar**: the running step (click to cancel), then *Gate passed / failed · N code smells*
-  (*· incremental* when only part of the tests ran).
+  the server. With `foreshock.coverage.showUncoveredLines`, the local check also lists uncovered and
+  partly covered new lines (information entries). Cleared when a new run starts.
+- **Status bar**: the running step (click to cancel), then *N code smells*, *Gate passed / failed ·
+  N code smells* or *Coverage failed · 78.3%*.
 - **Output → Foreshock**: every step with its duration, the exact commands (token masked), every
-  HTTP call, the scanner output.
+  git command of the snapshot, every HTTP call, the scanner output, the coverage per file.
 
 Only one run at a time; **Cancel** stops the whole process tree (on Windows with
 `taskkill /T /F`). Unsaved files are saved first.
 
-### The two commands share one analysis
+## What counts as your change
 
-Both commands analyze the **same pull request** on the server (`foreshock-<branch>`), so the later
-run **replaces** the earlier one. Analyze Changes sends no coverage, so it does **not** show a
-quality gate (it would fail on coverage only): the view says *not evaluated: run tests to check
-the gate*. The gate of your last test run stays visible, marked **stale** once a later Analyze
-Changes replaced it on the server.
+The scanner takes the **changed files** of a pull request from the **commits** between the merge
+base with the base branch and HEAD, then the changed lines inside those files from your working
+tree. A file you changed but did not commit would not count. `foreshock.includeChanges` decides
+what else counts:
 
-## Incremental coverage
+| `foreshock.includeChanges` | Counts as the pull request | Listed before the run (not counted) |
+|---|---|---|
+| `staged` (default) | branch commits + **staged** changes (`git add`) | unstaged edits and untracked files outside the branch commits |
+| `committed` | branch commits only | every uncommitted or untracked file outside the branch commits |
+| `all` | branch commits + every uncommitted change and untracked, not ignored file | nothing |
 
-Typical loop: the gate fails on coverage, you add a few tests, you run again. With
-`foreshock.coverage.incremental` on (the default), the second run executes **only your new
-tests**, yet SonarQube still receives the **complete** coverage. Every analysis of a pull request
-replaces the previous one, so Foreshock always sends the reports of the projects it did not run
-(from its cache) together with the fresh ones.
+**How it works (scanner runs):** right before `end`, Foreshock writes a temporary commit object of
+your index (`staged`) or of everything (`all`, through a copy of the index) on top of HEAD and
+points HEAD at it, detached. It does **not** touch your branch, your index, your files or your
+stash, and creates no branch or tag. The build already compiled your working tree, so only the
+"which files changed" part needs the commit. Right after `end`, HEAD goes back to your branch
+(`git symbolic-ref`), even when `end` fails. The commit message is *Foreshock temporary snapshot
+(not a real commit)*; HEAD's reflog shows the two moves (`foreshock: ...`), your branch's reflog
+nothing. The analysis keeps your real HEAD as its revision (`sonar.scm.revision`).
 
-**What runs when**, per test project:
+If VS Code closes during `end`, a marker in the git folder (`foreshock-snapshot.json`) remembers
+where HEAD was: the next start (or run) puts it back and tells you. If HEAD has moved since (you
+committed on top of it, for example), Foreshock touches nothing and shows what it knows; the marker
+goes only when you confirm. Nothing is snapshotted when there is nothing to include, during a
+merge, rebase, cherry-pick, revert or bisect (with a warning), or with git older than 2.13.
+Submodules and nested repositories are left as they are in the index.
 
-| Since the last run | What runs |
-|---|---|
-| Nothing it depends on changed | nothing: its cached coverage is reused |
-| Only **new tests** were added (new test methods or classes; existing code untouched) | only the new tests (`dotnet test --filter`) |
-| Production code, a project file, test data, or an existing test changed; a test was deleted | the whole project |
-| A new test project | the whole project |
-| Build/test settings, coverage tool, .NET SDK, `Directory.Build.*`, `global.json`, `NuGet.config` or the solution changed | everything (full run) |
+**Local coverage** uses the same rule for its new lines: `committed` → files changed between the
+merge base and HEAD, `staged` → files whose index differs from the merge base, `all` → all changed
+and untracked files; inside those files, the lines that differ from the merge base in your working
+tree (whitespace ignored, like the scanner).
 
-The first run (no cache yet) is a full run. **Foreshock: Run All Tests & Check Quality Gate**
-always runs everything (and refills the cache); **Foreshock: Clear Coverage Cache** deletes the
-cache. The view's last run shows *Test run: incremental — 1 project ran (3 new tests), 1 reused*,
-with each project's action and the reason; the output lists the whole plan.
+The effect on the **pull request's changed files** can only be seen on a server with pull request
+analysis (Developer Edition or higher); the development server of this project is a Community
+Build, where Foreshock verified that `end` runs on the detached snapshot and the repository is
+identical afterwards.
 
-**Why the result is exact.** Coverage is a union: a line is covered when any test covers it.
-Adding independent tests can only add covered lines; existing tests and the code they run are
-unchanged, so their cached coverage is still right. Foreshock hashes every file each test project
-depends on (its project references, transitively) and compares changed test files token by token,
-so anything other than a pure addition (an edited test body, a new field or constructor, a
-changed setup method, a new attribute with wider effect) runs the whole project. Cached reports
-are also checked against the source files they cover. When in doubt, it runs more, never less.
+Foreshock also warns when your local `master` is behind `origin/master` (the scanner uses the local
+one) and on shallow clones.
 
-**Limits.** The shortcut assumes tests are independent and deterministic. Tests that share state
-(static fields, shared fixtures, a database), depend on time, randomness, the network or files
-outside the projects, or enumerate the test assembly by reflection can cover different lines in a
-full run; use **Run All Tests** when that matters. Projects loaded by path or reflection rather
-than `ProjectReference` are not tracked, and floating NuGet versions (`1.*`) can change without any
-file changing (pin them or use a lock file). Incremental mode needs **coverlet**; with
-dotnet-coverage every run is a full run. Test projects in Microsoft.Testing.Platform mode rerun
-whole instead of running only new tests. The cache is per machine and checkout.
+## Local coverage
 
-**The cache** is in `.foreshock/` next to the solution, with a `.gitignore` inside so git ignores
-it. One run uses it at a time; a second VS Code window waits with an explanation. With a pull
-request analysis nothing changes on the server side: only which tests run locally and which report
-files the scanner gets. The full rules: [docs/incremental-coverage.md](https://github.com/myclr08/foreshock/blob/main/docs/incremental-coverage.md).
+**Run Tests & Check Coverage (local)** computes what SonarQube would compute for the coverage on
+new code of your pull request:
 
-### What counts as your change
+```
+Coverage = (covered conditions + covered lines) / (conditions to cover + lines to cover)
+```
 
-SonarQube analyzes the files your **branch commits** changed compared with the base branch.
-Uncommitted edits count only inside those files; **untracked files and edits to other files are not
-part of the pull request**. Foreshock lists such files and asks before it continues: commit them
-first (no push needed). It also warns when your local `master` is behind `origin/master` (the
-scanner uses the local one) and on shallow clones.
+on the new lines only. **Lines to cover** are new lines with a coverlet sequence point, a
+**condition** is a branch point (several test projects: a line or condition counts as covered when
+any of them covers it, exactly like the server merges reports). The value is rounded to one decimal
+the way the server stores it, and the gate's conditions on `new_coverage`, `new_line_coverage` and
+`new_branch_coverage` are evaluated with that value. *N more lines to cover* is how many more
+lines or conditions must be covered to pass.
+
+- **Threshold**: the quality gate of the project on the server (`api/qualitygates/get_by_project`,
+  `api/qualitygates/show`), read once per VS Code session. No coverage condition: the figure is
+  shown with *no coverage rule in the quality gate*.
+- **Small changes**: like the server (`sonar.qualitygate.ignoreSmallChanges`, on by default), the
+  coverage conditions are ignored when the change has fewer than 20 new lines of code (counted
+  locally: lines that are not blank, comments or directives).
+- **Exclusions**: `sonar.exclusions` and `sonar.coverage.exclusions` of the project
+  (`api/settings/values`), overridden by the same keys in `foreshock.scannerProperties`, matched
+  with SonarQube's patterns against the solution- and project-relative path. Test projects are
+  test code (no coverage), like for the scanner.
+- **Verified** on the local SonarQube 26.2 with the sample solution: for a commit with a new
+  method (9 new lines to cover, 4 uncovered, 8 conditions, 6 uncovered) the local figures were
+  identical to the server's (41.2%), and so were the overall numbers when every line counts as new
+  (76.7%, 29 lines, 14 conditions) and those of the sample branch (19.5%, 70 lines, 48 conditions).
+- **Can differ** when a project with new code is loaded by no test project (the server counts its
+  executable lines as uncovered; coverlet never sees it, the view warns), with test projects
+  without `coverlet.collector`, or when the team's pipeline uses another coverage tool (counts
+  differ between tools). It needs `coverlet.collector` in the test projects (the default of the
+  `dotnet new` test templates).
 
 ## When something fails
 
@@ -134,22 +161,24 @@ Errors say what to do and offer a button: connect again (expired token), install
 run `dotnet restore` once (Foreshock never restores), fetch the base branch, select the project.
 **Foreshock: Copy Diagnostic Log** copies the log with the token removed; the second option also
 replaces the server address, project and pull request keys, branch names, local paths, project
-and test names and your user name, so you can share it outside your company.
+names and your user name, so you can share it outside your company.
 
 ## Requirements
 
 - **SonarQube Server Developer Edition or higher** (pull request analysis), 9.9 LTA or newer;
-  primary target 2026.1. Community Build / Community Edition is refused with an explanation.
+  primary target 2026.1. Community Build / Community Edition is refused for the scanner runs with
+  an explanation (the local coverage check works with it).
 - A **user token** with **Browse** and **Execute Analysis** on the project. A *Global Analysis
   Token* cannot read results.
-- **.NET SDK** (`dotnet` on PATH or `foreshock.dotnetPath`), **git**, packages restored once
-  (`dotnet restore`).
+- **.NET SDK** (`dotnet` on PATH or `foreshock.dotnetPath`), **git** (2.13 or newer for staged
+  changes), packages restored once (`dotnet restore`).
 - **SonarScanner for .NET** as a dotnet tool: `dotnet tool install --global dotnet-sonarscanner`
   (**Foreshock: Install SonarScanner for .NET** does it). Where NuGet is blocked, download the
   scanner zip (.NET version), unzip it and set `foreshock.scannerPath` to the folder.
 - Java: provided by the server (10.6+ with SonarScanner for .NET 7+) unless an administrator
   turned that off; otherwise Java 17+ in `JAVA_HOME` or `sonar.scanner.javaExePath`.
-- Coverage: `coverlet.collector` in the test projects, or the `dotnet-coverage` tool.
+- Coverage: `coverlet.collector` in the test projects (Full Analysis also works with the
+  `dotnet-coverage` tool).
 - A solution file (`.sln` or `.slnx`); with several, Foreshock asks once.
 
 ## Settings
@@ -160,22 +189,29 @@ and test names and your user name, so you can share it outside your company.
 | `foreshock.projectKey` | | Project key; empty: detected or asked once. |
 | `foreshock.baseBranch` | `master` | `sonar.pullrequest.base`; must exist locally or as `origin/<name>`. |
 | `foreshock.pullRequestKey` | | Empty: `foreshock-<branch>` (never collides with CI's numeric keys). |
+| `foreshock.includeChanges` | `staged` | `staged`, `committed` or `all` ([What counts as your change](#what-counts-as-your-change)). |
 | `foreshock.solution` | | `.sln`/`.slnx` to build; empty: the only one, or asked once. |
 | `foreshock.dotnetPath` | `dotnet` | The dotnet executable. |
 | `foreshock.scannerPath` | | Scanner folder, `SonarScanner.MSBuild.dll` or `.exe` when it is not a dotnet tool. |
-| `foreshock.coverageTool` | `auto` | `auto`, `coverlet`, `dotnet-coverage` or `none`. |
+| `foreshock.coverageTool` | `auto` | Full Analysis: `auto`, `coverlet`, `dotnet-coverage` or `none`. The local check always uses coverlet. |
+| `foreshock.coverage.showUncoveredLines` | `false` | Uncovered new lines of the local check in the Problems panel. |
 | `foreshock.testArguments` | `[]` | Extra `dotnet test` arguments (`--settings x.runsettings`, `--filter ...`). |
 | `foreshock.buildArguments` | `[]` | Extra `dotnet build` arguments (`-c Release` is repeated for the tests). |
-| `foreshock.scannerProperties` | `{}` | Extra `/d:` analysis properties (`sonar.exclusions`, ...). |
+| `foreshock.scannerProperties` | `{}` | Extra `/d:` analysis properties (`sonar.exclusions`, ...); the local check honours the exclusions too. |
 | `foreshock.tokenTransport` | `environment` | `environment` (`SONARQUBE_SCANNER_PARAMS`) or `argument` (`/d:sonar.token=`, masked). |
 | `foreshock.analysisTimeoutSeconds` | `600` | How long to wait for the server to process the analysis. |
 | `foreshock.keepScannerFiles` | `false` | Keep `.sonarqube/` after a run (it instruments later builds while it exists). |
-| `foreshock.coverage.incremental` | `true` | Run only what changed and reuse cached coverage ([Incremental coverage](#incremental-coverage)). |
 
 ## Limits
 
 - Each branch has one pull request analysis on the server, visible to others in the project's
   pull request list and removed by the server after its inactivity period.
+- With a snapshot, the server's line-by-line blame of the included lines names the temporary
+  commit (your git identity, the time of the run); it is replaced by the real commit's at the next
+  analysis after you commit. The temporary commit object stays in your repository as an unreachable
+  object until git's garbage collection.
+- While `end` runs (seconds), HEAD is detached: a commit made in that moment lands on the snapshot;
+  Foreshock then leaves HEAD alone and tells you.
 - If the SonarQube project is bound to a DevOps platform, the server may record a decoration
   warning for the Foreshock pull request (it does not exist there).
 - Test projects on Microsoft.Testing.Platform need a coverage tool that supports it.

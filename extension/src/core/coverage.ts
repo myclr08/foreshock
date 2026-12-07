@@ -1,7 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { isTestProjectText } from '../incremental/msbuild';
-import { solutionProjects } from './solution';
+import { solutionProjects, xmlAttribute } from './solution';
 
 export type CoverageSetting = 'auto' | 'coverlet' | 'dotnet-coverage' | 'none';
 export type CoverageTool = 'coverlet' | 'dotnet-coverage' | 'none';
@@ -14,12 +13,24 @@ function read(file: string): string {
   }
 }
 
+const TEST_PACKAGES = /^(Microsoft\.NET\.Test\.Sdk|xunit|xunit\.v3|xunit\.core|xunit\.v3\.core|NUnit|MSTest|MSTest\.TestFramework|TUnit|TUnit\.Core)$/i;
+
 /**
  * A test project: references the test SDK or a test framework, uses MSTest.Sdk, or sets
- * IsTestProject. The same rule as the incremental coverage engine (one implementation).
+ * IsTestProject (commented-out XML does not count).
  */
 export function isTestProject(projectFile: string, text = read(projectFile)): boolean {
-  return isTestProjectText(text);
+  const clean = text.replace(/<!--[\s\S]*?-->/g, '');
+  if (/<IsTestProject>\s*true\s*<\/IsTestProject>/i.test(clean) || /Sdk\s*=\s*"MSTest\.Sdk/i.test(clean)) {
+    return true;
+  }
+  for (const match of clean.matchAll(/<PackageReference\b([^>]*)>/gi)) {
+    const include = xmlAttribute(match[1], 'Include');
+    if (include && TEST_PACKAGES.test(include.trim())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** `Directory.Build.props`/`.targets` files that apply to a project (its folder and every folder above). */

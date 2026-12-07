@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
-import { currentBranch, defaultPullRequestKey, gitSnapshot, parseStatusPaths, pullRequestScope, repositoryRoot, resolveBaseRef } from '../../src/core/git';
+import { currentBranch, defaultPullRequestKey, gitSnapshot, gitVersion, parseStatusV2, pullRequestScope, repositoryRoot, resolveBaseRef } from '../../src/core/git';
 import { git, gitRepo, tempDir, writeFile } from './helpers';
 
 describe('git', () => {
@@ -52,11 +52,14 @@ describe('git', () => {
       writeFile(path.join(dir, 'Committed.cs'), 'a\nb\n'); // edit inside a branch file: part of the PR
       writeFile(path.join(dir, 'README.md'), 'changed\n'); // edit outside: not part of the PR
       writeFile(path.join(dir, 'src', 'New File.cs'), 'n\n'); // untracked: not part of the PR
+      writeFile(path.join(dir, 'Staged.cs'), 's\n');
+      git(dir, 'add', 'Staged.cs'); // staged: part of the PR with includeChanges "staged"
       // origin/master is ahead of the local master.
       git(dir, 'update-ref', 'refs/remotes/origin/master', 'HEAD');
       const scope = await pullRequestScope(dir, 'master', 'refs/heads/master');
       expect(scope.mergeBase).toMatch(/^[0-9a-f]{40}$/);
-      expect(scope.outsideBranch.sort()).toEqual(['README.md', 'src/New File.cs']);
+      expect(scope.outsideBranch.sort()).toEqual(['README.md', 'Staged.cs', 'src/New File.cs']);
+      expect(scope.notStaged.sort()).toEqual(['README.md', 'src/New File.cs']);
       expect(scope.localBaseBehind).toBe(1);
       expect(scope.shallow).toBe(false);
     } finally {
@@ -64,8 +67,33 @@ describe('git', () => {
     }
   });
 
-  it('parses porcelain status paths', () => {
-    expect(parseStatusPaths(' M a.cs\n?? "b c.cs"\nR  old.cs -> new.cs\n')).toEqual(['a.cs', 'b c.cs', 'new.cs']);
+  it('parses porcelain v2 status (-z): staged, unstaged, renames, untracked, ignored, submodules, unmerged', () => {
+    const output = [
+      '1 .M N... 100644 100644 100644 aaa aaa a.cs',
+      '1 M. N... 100644 100644 100644 aaa bbb dir/b c.cs',
+      '2 R. N... 100644 100644 100644 aaa aaa R100 new name.cs',
+      'old name.cs',
+      '1 .M S.M. 160000 160000 160000 ccc ccc libs/sub',
+      'u UU N... 100644 100644 100644 100644 a b c conflict.cs',
+      '? untracked.cs',
+      '! bin/x.dll',
+      '',
+    ].join('\0');
+    expect(parseStatusV2(output)).toEqual([
+      { path: 'a.cs', staged: false, unstaged: true, untracked: false, ignored: false, unmerged: false, submodule: false },
+      { path: 'dir/b c.cs', staged: true, unstaged: false, untracked: false, ignored: false, unmerged: false, submodule: false },
+      { path: 'new name.cs', staged: true, unstaged: false, untracked: false, ignored: false, unmerged: false, submodule: false },
+      { path: 'libs/sub', staged: false, unstaged: true, untracked: false, ignored: false, unmerged: false, submodule: true },
+      { path: 'conflict.cs', staged: true, unstaged: true, untracked: false, ignored: false, unmerged: true, submodule: false },
+      { path: 'untracked.cs', staged: false, unstaged: false, untracked: true, ignored: false, unmerged: false, submodule: false },
+      { path: 'bin/x.dll', staged: false, unstaged: false, untracked: false, ignored: true, unmerged: false, submodule: false },
+    ]);
+  });
+
+  it('reads the git version, and none when git cannot start', async () => {
+    expect((await gitVersion())?.[0]).toBeGreaterThanOrEqual(2);
+    expect(await gitVersion(async () => ({ code: null, stdout: '', stderr: 'spawn git ENOENT' }))).toBeUndefined();
+    expect(await gitVersion(async () => ({ code: 0, stdout: 'git version 2.39.5.windows.1\n', stderr: '' }))).toEqual([2, 39]);
   });
 
   it('is undefined outside a repository', async () => {

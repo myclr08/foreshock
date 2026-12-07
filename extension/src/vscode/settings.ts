@@ -8,8 +8,8 @@ export interface Settings extends RunSettings {
   serverUrl: string;
   projectKey: string;
   solution: string;
-  /** foreshock.coverage.incremental: run only what changed and reuse cached coverage. */
-  incrementalCoverage: boolean;
+  /** foreshock.coverage.showUncoveredLines: info entries in the Problems panel for uncovered new lines (local coverage). */
+  showUncoveredLines: boolean;
 }
 
 function strings(value: unknown): string[] {
@@ -36,7 +36,8 @@ export function readSettings(scope?: vscode.Uri): Settings {
     tokenTransport: config.get<string>('tokenTransport', 'environment') === 'argument' ? 'argument' : 'environment',
     analysisTimeoutSeconds: Number.isFinite(timeout) && timeout >= 10 ? timeout : 600,
     keepScannerFiles: config.get<boolean>('keepScannerFiles', false),
-    incrementalCoverage: config.get<boolean>('coverage.incremental', true) !== false,
+    includeChanges: (['staged', 'committed', 'all'] as const).find((v) => v === config.get<string>('includeChanges', 'staged')) ?? 'staged',
+    showUncoveredLines: config.get<boolean>('coverage.showUncoveredLines', false) === true,
   };
 }
 
@@ -54,6 +55,7 @@ export function describeSettings(settings: Settings): Record<string, string> {
     tokenTransport: settings.tokenTransport,
     analysisTimeoutSeconds: String(settings.analysisTimeoutSeconds),
     keepScannerFiles: String(settings.keepScannerFiles),
-    incrementalCoverage: String(settings.incrementalCoverage),
+    includeChanges: settings.includeChanges,
+    showUncoveredLines: String(settings.showUncoveredLines),
   };
 }

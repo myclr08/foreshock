@@ -10,7 +10,6 @@ import {
   lookupTools,
   parseToolList,
   scannerEnvironment,
-  testInvocation,
   testPlan,
   type ScannerInvocation,
 } from '../../src/core/scanner';
@@ -55,6 +54,12 @@ describe('scanner commands', () => {
     expect(beginArgs(global, { ...settings, pullRequest: undefined }).some((a) => a.includes('pullrequest'))).toBe(false);
   });
 
+  it('pins the analysis to the branch HEAD with sonar.scm.revision (a user value cannot override it)', () => {
+    const sha = 'a'.repeat(40);
+    const args = beginArgs(global, { ...settings, revision: sha, properties: { 'sonar.scm.revision': 'b'.repeat(40) } });
+    expect(args.filter((a) => a.startsWith('/d:sonar.scm.revision='))).toEqual([`/d:sonar.scm.revision=${sha}`]);
+  });
+
   it('puts the token into SONARQUBE_SCANNER_PARAMS (read by begin and end), merging existing parameters, and drops SONAR_TOKEN', () => {
     const env = scannerEnvironment({ PATH: '/bin', SONAR_TOKEN: 'inherited', SONARQUBE_SCANNER_PARAMS: '{"sonar.verbose":"true","sonar.token":"old"}' }, settings);
     expect(env.SONAR_TOKEN).toBeUndefined();
@@ -69,6 +74,8 @@ describe('scanner commands', () => {
 
   it('builds without restore and repeats the configuration for the tests', () => {
     expect(buildCommand('dotnet', 'S.sln', ['-c', 'Release'])).toEqual({ command: 'dotnet', args: ['build', 'S.sln', '--no-restore', '--no-incremental', '-nologo', '-c', 'Release'] });
+    // Without the scanner (local coverage): a normal incremental build.
+    expect(buildCommand('dotnet', 'S.sln', [], true)).toEqual({ command: 'dotnet', args: ['build', 'S.sln', '--no-restore', '-nologo'] });
     expect(configurationOf(['--configuration:Debug'])).toBe('Debug');
     expect(configurationOf(['-p:Configuration=Release'])).toBe('Release');
     expect(configurationOf(['-v', 'q'])).toBeUndefined();
@@ -78,59 +85,20 @@ describe('scanner commands', () => {
     const dir = path.join('/r', '.sonarqube', 'foreshock-tests');
     const base = { dotnetPath: 'dotnet', solution: 'S.sln', resultsDirectory: dir, buildArguments: ['-c', 'Release'], testArguments: ['--settings', 'a b.runsettings'] };
     const coverlet = testPlan({ ...base, tool: 'coverlet' });
-    expect(coverlet.commands).toEqual([
-      {
-        command: 'dotnet',
-        args: ['test', 'S.sln', '--no-build', '--results-directory', dir, '--nologo', '--logger', 'trx', '--configuration', 'Release', '--collect', 'XPlat Code Coverage;Format=opencover', '--settings', 'a b.runsettings'],
-      },
-    ]);
+    expect(coverlet.command).toEqual({
+      command: 'dotnet',
+      args: ['test', 'S.sln', '--no-build', '--nologo', '--logger', 'trx', '--results-directory', dir, '--configuration', 'Release', '--collect', 'XPlat Code Coverage;Format=opencover', '--settings', 'a b.runsettings'],
+    });
     const slash = dir.split(path.sep).join('/');
     expect(coverlet.properties).toEqual({ 'sonar.cs.vstest.reportsPaths': `${slash}/**/*.trx`, 'sonar.cs.opencover.reportsPaths': `${slash}/**/coverage.opencover.xml` });
 
     const dc = testPlan({ ...base, tool: 'dotnet-coverage' });
-    expect(dc.commands[0].args.slice(0, 7)).toEqual(['coverage', 'collect', '-f', 'xml', '-o', path.join(dir, 'coverage.xml'), expect.stringContaining('dotnet test S.sln --no-build')]);
-    expect(dc.commands[0].args[6]).toContain('"a b.runsettings"');
+    expect(dc.command.args.slice(0, 7)).toEqual(['coverage', 'collect', '-f', 'xml', '-o', path.join(dir, 'coverage.xml'), expect.stringContaining('dotnet test S.sln --no-build')]);
+    expect(dc.command.args[6]).toContain('"a b.runsettings"');
     expect(dc.properties['sonar.cs.vscoveragexml.reportsPaths']).toBe(`${slash}/coverage.xml`);
 
     const none = testPlan({ ...base, tool: 'none' });
     expect(Object.keys(none.properties)).toEqual(['sonar.cs.vstest.reportsPaths']);
-  });
-
-  it('plans one run per test target with filters, and takes explicit report paths', () => {
-    const plan = testPlan({
-      dotnetPath: 'dotnet',
-      solution: 'S.sln',
-      tool: 'coverlet',
-      resultsDirectory: '/r/all',
-      buildArguments: [],
-      testArguments: [],
-      targets: [
-        { path: 'A.Tests.csproj', resultsDirectory: '/r/a', filter: 'FullyQualifiedName~A' },
-        { path: 'B.Tests.csproj', resultsDirectory: '/r/b' },
-      ],
-      reportPaths: ['/r/merged/coverage.opencover.xml', '/r/b/x.xml'],
-    });
-    expect(plan.commands.map((c) => c.args.slice(0, 2))).toEqual([['test', 'A.Tests.csproj'], ['test', 'B.Tests.csproj']]);
-    expect(plan.commands[0].args).toContain('FullyQualifiedName~A');
-    expect(plan.commands[1].args).not.toContain('--filter');
-    expect(plan.properties['sonar.cs.opencover.reportsPaths']).toBe('/r/merged/coverage.opencover.xml,/r/b/x.xml');
-    expect(plan.properties['sonar.cs.vstest.reportsPaths']).toBe('/r/a/**/*.trx,/r/b/**/*.trx');
-
-    // An explicit empty target list runs nothing (every project reuses its cached coverage).
-    const nothing = testPlan({ dotnetPath: 'dotnet', solution: 'S.sln', tool: 'coverlet', resultsDirectory: '/r/all', buildArguments: [], testArguments: [], targets: [], reportPaths: ['/c/a.xml'], trxPaths: ['/c/*.trx'] });
-    expect(nothing.commands).toEqual([]);
-    expect(nothing.properties).toEqual({ 'sonar.cs.vstest.reportsPaths': '/c/*.trx', 'sonar.cs.opencover.reportsPaths': '/c/a.xml' });
-  });
-
-  it('builds one test command from the engine\'s base arguments', () => {
-    const command = testInvocation({
-      dotnetPath: 'dotnet',
-      tool: 'coverlet',
-      baseArgs: ['test', '/s/T.csproj', '--no-build', '--results-directory', '/c/runs/1/T', '--filter', 'FullyQualifiedName~A.B.'],
-      buildArguments: ['-c', 'Release'],
-      testArguments: ['--blame'],
-    });
-    expect(command.args).toEqual(['test', '/s/T.csproj', '--no-build', '--results-directory', '/c/runs/1/T', '--filter', 'FullyQualifiedName~A.B.', '--nologo', '--logger', 'trx', '--configuration', 'Release', '--collect', 'XPlat Code Coverage;Format=opencover', '--blame']);
   });
 });
 

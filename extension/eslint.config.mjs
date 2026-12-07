@@ -12,10 +12,10 @@ export default tseslint.config(
     },
   },
   {
-    // The core and the incremental engine must stay free of the vscode module so they can be tested in plain Node.
-    files: ['src/core/**/*.ts', 'src/incremental/**/*.ts'],
+    // The core must stay free of the vscode module so it can be tested in plain Node.
+    files: ['src/core/**/*.ts'],
     rules: {
-      'no-restricted-imports': ['error', { paths: [{ name: 'vscode', message: 'src/core and src/incremental must not depend on vscode.' }] }],
+      'no-restricted-imports': ['error', { paths: [{ name: 'vscode', message: 'src/core must not depend on vscode.' }] }],
     },
   },
   {

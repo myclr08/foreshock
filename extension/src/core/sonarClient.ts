@@ -75,6 +75,19 @@ export interface GateStatus {
   ignoredConditions: boolean;
 }
 
+/** A condition of a quality gate definition (`api/qualitygates/show`). */
+export interface GateDefinitionCondition {
+  metric: string;
+  /** `LT` (fails below `error`) or `GT` (fails above). */
+  op: string;
+  error: string;
+}
+
+export interface GateDefinition {
+  name: string;
+  conditions: GateDefinitionCondition[];
+}
+
 export interface CeTask {
   id: string;
   /** PENDING, IN_PROGRESS, SUCCESS, FAILED, CANCELED */
@@ -448,6 +461,38 @@ export class SonarClient {
       })),
       ignoredConditions: status.ignoredConditions === true,
     };
+  }
+
+  /**
+   * The quality gate assigned to the project (`api/qualitygates/get_by_project`, the default gate
+   * when none is assigned) and its conditions (`api/qualitygates/show`). Browse on the project.
+   */
+  async projectGate(projectKey: string, signal?: AbortSignal): Promise<GateDefinition> {
+    const assigned = await this.getJson<{ qualityGate?: { name?: string } }>('/api/qualitygates/get_by_project', { project: projectKey }, { signal });
+    const name = assigned.qualityGate?.name;
+    if (!name) {
+      return { name: '', conditions: [] };
+    }
+    const gate = await this.getJson<{ name?: string; conditions?: { metric?: string; op?: string; error?: string }[] }>('/api/qualitygates/show', { name }, { signal });
+    return {
+      name: gate.name ?? name,
+      conditions: (gate.conditions ?? [])
+        .filter((c) => c.metric && c.op && c.error !== undefined)
+        .map((c) => ({ metric: c.metric as string, op: c.op as string, error: String(c.error) })),
+    };
+  }
+
+  /** Effective values of settings for a project (`api/settings/values`): multi-value settings as lists. */
+  async settingValues(projectKey: string, keys: readonly string[], signal?: AbortSignal): Promise<Map<string, string | string[]>> {
+    const result = await this.getJson<{ settings?: { key: string; value?: string; values?: string[] }[] }>('/api/settings/values', { component: projectKey, keys: keys.join(',') }, { signal });
+    const values = new Map<string, string | string[]>();
+    for (const setting of result.settings ?? []) {
+      const value = setting.values ?? setting.value;
+      if (value !== undefined) {
+        values.set(setting.key, value);
+      }
+    }
+    return values;
   }
 
   /** Measure values of the pull request (`value`, or `period.value` for new-code metrics on older servers). */

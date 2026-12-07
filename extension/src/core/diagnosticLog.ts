@@ -41,7 +41,7 @@ export interface RedactionOptions {
     branches?: readonly string[];
     paths?: readonly string[];
     userName?: string;
-    /** Project names, test namespaces, classes and methods (`<name-1>`, ...); dots count as word boundaries. */
+    /** Project names and their dot-separated parts (`<name-1>`, ...); dots count as word boundaries. */
     names?: readonly string[];
   };
 }

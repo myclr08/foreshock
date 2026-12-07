@@ -1,7 +1,8 @@
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { resolveIssuePaths, runAnalysis, type RunInput, type RunSettings, type StepId } from '../../src/core/analysis';
+import { resolveIssuePaths, runAnalysis, type RunInput, type RunKind, type RunSettings, type StepId } from '../../src/core/analysis';
 import { ForeshockError } from '../../src/core/errors';
 import type { RunOptions } from '../../src/core/processRunner';
 import { MemoryLogger } from '../../src/core/logger';
@@ -23,6 +24,7 @@ const settings = (over: Partial<RunSettings> = {}): RunSettings => ({
   tokenTransport: 'environment',
   analysisTimeoutSeconds: 5,
   keepScannerFiles: false,
+  includeChanges: 'staged',
   ...over,
 });
 
@@ -85,7 +87,7 @@ function pathWithoutJava(): string {
   return (process.env.PATH ?? '').split(path.delimiter).filter((d) => d && !fs.existsSync(path.join(d, exe))).join(path.delimiter);
 }
 
-async function analyze(kind: 'smells' | 'gate', server: FakeServer, procs: FakeProcesses, over: Partial<RunInput> = {}, signal = new AbortController().signal) {
+async function analyze(kind: RunKind, server: FakeServer, procs: FakeProcesses, over: Partial<RunInput> = {}, signal = new AbortController().signal) {
   const logger = new MemoryLogger();
   const steps: StepId[] = [];
   const client = new SonarClient({ serverUrl: 'https://sonar.example.com', token: TOKEN, transport: server.transport, logger });
@@ -98,7 +100,7 @@ async function analyze(kind: 'smells' | 'gate', server: FakeServer, procs: FakeP
 }
 
 describe('runAnalysis', () => {
-  it('Analyze Changes: begin with PR parameters, build without restore, end, wait, code smells mapped to local files', async () => {
+  it('Analyze Code Smells: begin with PR parameters, build without restore, end, wait, code smells mapped to local files', async () => {
     const server = server2026();
     const procs = processes();
     const { run, logger, steps } = await analyze('smells', server, procs);
@@ -107,7 +109,7 @@ describe('runAnalysis', () => {
     expect(steps).toEqual(['server', 'git', 'tools', 'begin', 'build', 'end', 'wait', 'results']);
     const scanner = procs.calls.filter((c) => c.args.includes('sonarscanner'));
     expect(scanner.map((c) => c.args)).toEqual([
-      ['sonarscanner', 'begin', '/k:foreshock-sample', '/d:sonar.host.url=https://sonar.example.com', '/d:sonar.pullrequest.key=foreshock-feature-smells', '/d:sonar.pullrequest.branch=feature/smells', '/d:sonar.pullrequest.base=master'],
+      ['sonarscanner', 'begin', '/k:foreshock-sample', '/d:sonar.host.url=https://sonar.example.com', '/d:sonar.pullrequest.key=foreshock-feature-smells', '/d:sonar.pullrequest.branch=feature/smells', '/d:sonar.pullrequest.base=master', `/d:sonar.scm.revision=${git(dir, 'rev-parse', 'HEAD')}`],
       ['sonarscanner', 'end'],
     ]);
     expect(scanner[0].env?.SONAR_TOKEN).toBeUndefined();
@@ -135,17 +137,19 @@ describe('runAnalysis', () => {
     expect(logger.text).not.toContain(TOKEN);
   });
 
-  it('Run Tests & Check Quality Gate: coverlet coverage, tests, gate conditions and measures', async () => {
+  it('Full Analysis: coverlet coverage, tests, gate conditions and measures', async () => {
     const server = server2026();
     const procs = processes();
-    const { run, steps } = await analyze('gate', server, procs, { settings: settings({ buildArguments: ['-c', 'Release'], keepScannerFiles: true }) });
+    const { run, steps } = await analyze('full', server, procs, { settings: settings({ buildArguments: ['-c', 'Release'], keepScannerFiles: true }) });
     const result = await run;
     expect(steps).toContain('test');
     const begin = procs.argsOf('begin')[0];
     const results = path.join(dir, '.sonarqube', 'foreshock-tests').split(path.sep).join('/');
     expect(begin).toContain(`/d:sonar.cs.opencover.reportsPaths=${results}/**/coverage.opencover.xml`);
     expect(begin).toContain(`/d:sonar.cs.vstest.reportsPaths=${results}/**/*.trx`);
+    expect(procs.argsOf('test')).toHaveLength(1);
     const test = procs.argsOf('test')[0];
+    expect(test.slice(0, 3)).toEqual(['test', solution, '--no-build']);
     expect(test).toEqual(expect.arrayContaining(['--no-build', '--collect', 'XPlat Code Coverage;Format=opencover', '--configuration', 'Release']));
     expect(procs.calls.find((c) => c.args.includes('test'))?.env?.SONAR_TOKEN).toBeUndefined();
     expect(result.coverageTool).toBe('coverlet');
@@ -281,6 +285,161 @@ describe('runAnalysis', () => {
     expect(procs.calls.find((c) => c.args.includes('begin'))?.env?.SONAR_TOKEN).toBeUndefined();
     expect(logger.text).toContain('/d:sonar.token=*****');
     expect(logger.text).not.toContain(TOKEN);
+  });
+});
+
+describe('staged changes: a temporary snapshot around end', () => {
+  /** Commits the sample files on the branch, then stages a change to a file no branch commit touches. */
+  function stageOutsideChange(): void {
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'sample');
+    git(dir, 'branch', '-f', 'master');
+    writeFile(path.join(dir, 'src', 'SmellSample', 'PriceCalculator.cs'), 'class P { int x; }');
+    git(dir, 'commit', '-q', '-am', 'branch work');
+    writeFile(path.join(dir, 'src', 'SmellSample', 'ShippingRules.cs'), 'class S { int staged; }');
+    git(dir, 'add', 'src/SmellSample/ShippingRules.cs');
+  }
+  const repoState = () => ({
+    head: git(dir, 'rev-parse', 'HEAD'),
+    ref: git(dir, 'symbolic-ref', 'HEAD'),
+    status: git(dir, 'status', '--porcelain=v2'),
+    cached: git(dir, 'diff', '--cached'),
+  });
+
+  it('end sees HEAD at a detached snapshot of the index; afterwards HEAD, index and working tree are as before', async () => {
+    stageOutsideChange();
+    const before = repoState();
+    let during: { head: string; detached: boolean; files: string } | undefined;
+    const base = processes();
+    const procs = new FakeProcesses()
+      .on(has('end'), (o) => {
+        during = { head: git(dir, 'rev-parse', 'HEAD'), detached: spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: dir }).status !== 0, files: git(dir, 'diff', '--name-only', 'master', 'HEAD') };
+        return base.run(o);
+      })
+      .on(() => true, (o) => base.run(o));
+    const { run, logger } = await analyze('smells', server2026(), procs);
+    const result = await run;
+    expect(during?.detached).toBe(true);
+    expect(during?.head).not.toBe(before.head);
+    expect(during?.files.split('\n').sort()).toEqual(['src/SmellSample/PriceCalculator.cs', 'src/SmellSample/ShippingRules.cs']);
+    expect(repoState()).toEqual(before);
+    expect(result.snapshot).toEqual({ mode: 'staged', files: 1 });
+    // begin pins the analysis to the real HEAD, never the snapshot.
+    expect(procs.argsOf('begin')[0]).toContain(`/d:sonar.scm.revision=${before.head}`);
+    expect(logger.text).toMatch(/git> git .*update-ref --no-deref .*HEAD/);
+    expect(logger.text).toMatch(/HEAD restored: refs\/heads\/feature\/smells/);
+  });
+
+  it('restores HEAD when end fails, and makes no snapshot with includeChanges "committed"', async () => {
+    stageOutsideChange();
+    const before = repoState();
+    const base = processes();
+    const failing = new FakeProcesses().on(has('end'), { exitCode: 1, output: fixture('scanner-output', 'end-no-execute-analysis.log') }).on(() => true, (o) => base.run(o));
+    await expect((await analyze('smells', server2026(), failing)).run).rejects.toMatchObject({ code: 'noExecuteAnalysis' });
+    expect(repoState()).toEqual(before);
+
+    let asked: { files: string[]; mode: string } | undefined;
+    const procs = processes();
+    const logger = new MemoryLogger();
+    const server = server2026();
+    const client = new SonarClient({ serverUrl: 'https://sonar.example.com', token: TOKEN, transport: server.transport, logger });
+    const result = await runAnalysis(
+      { kind: 'smells', solution, projectKey: 'foreshock-sample', token: TOKEN, settings: settings({ includeChanges: 'committed' }) },
+      { client, runProcess: procs.run, logger, confirmOutsideFiles: async (files, mode) => ((asked = { files, mode }), true) },
+      new AbortController().signal,
+    );
+    expect(asked).toEqual({ files: ['src/SmellSample/ShippingRules.cs'], mode: 'committed' });
+    expect(result.snapshot).toBeUndefined();
+    expect(logger.text).not.toContain('update-ref');
+  });
+
+  it('staged mode lists only files that are neither staged nor committed; a merge in progress falls back to committed', async () => {
+    stageOutsideChange();
+    writeFile(path.join(dir, 'Untracked.cs'), 'class U { }');
+    let asked: string[] = [];
+    const procs = processes();
+    const logger = new MemoryLogger();
+    const server = server2026();
+    const client = new SonarClient({ serverUrl: 'https://sonar.example.com', token: TOKEN, transport: server.transport, logger });
+    const go = (over: Partial<RunSettings>) =>
+      runAnalysis(
+        { kind: 'smells', solution, projectKey: 'foreshock-sample', token: TOKEN, settings: settings(over) },
+        { client, runProcess: procs.run, logger, confirmOutsideFiles: async (files) => ((asked = files), true) },
+        new AbortController().signal,
+      );
+    await go({});
+    expect(asked).toEqual(['Untracked.cs']);
+    asked = [];
+    await go({ includeChanges: 'all' });
+    expect(asked).toEqual([]);
+    fs.writeFileSync(path.join(dir, '.git', 'MERGE_HEAD'), `${git(dir, 'rev-parse', 'master')}\n`);
+    const merging = await go({});
+    expect(merging.warnings.some((w) => w.includes('a merge is in progress'))).toBe(true);
+    expect(asked.sort()).toEqual(['Untracked.cs', 'src/SmellSample/ShippingRules.cs']);
+    expect(merging.snapshot).toBeUndefined();
+  });
+});
+
+describe('Run Tests & Check Coverage (local)', () => {
+  const calc = () => path.join(dir, 'src', 'SmellSample', 'PriceCalculator.cs');
+  /** dotnet test writes a coverlet report: PriceCalculator.cs lines 1-4 (3 covered), one condition of two on line 2. */
+  function coverageProcesses(): FakeProcesses {
+    return new FakeProcesses()
+      .on(has('tool', 'list', '--global'), { output: TOOLS })
+      .on(has('tool', 'list'), { output: '' })
+      .on(has('build'), { exitCode: 0, output: 'Build succeeded.' })
+      .on(has('test'), (o) => {
+        const results = o.args[o.args.indexOf('--results-directory') + 1];
+        writeFile(
+          path.join(results, 'guid', 'coverage.opencover.xml'),
+          `<CoverageSession><Modules><Module><Files><File uid="1" fullPath="${calc()}" /></Files><Classes><Class><Methods><Method><Name>M</Name><FileRef uid="1" /><SequencePoints><SequencePoint vc="1" sl="1" fileid="1" /><SequencePoint vc="1" sl="2" fileid="1" /><SequencePoint vc="1" sl="3" fileid="1" /><SequencePoint vc="0" sl="4" fileid="1" /></SequencePoints><BranchPoints><BranchPoint vc="1" path="0" offset="1" offsetend="2" sl="2" fileid="1" /><BranchPoint vc="0" path="1" offset="1" offsetend="3" sl="2" fileid="1" /></BranchPoints></Method></Methods></Class></Classes></Module></Modules></CoverageSession>`,
+        );
+        return { exitCode: 0, output: 'Passed!  - Failed:     0, Passed:     5, Skipped:     0, Total:     5, Duration: 1 s - SmellSample.Tests.dll (net8.0)' };
+      });
+  }
+
+  beforeEach(() => {
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'sample');
+    git(dir, 'branch', '-f', 'master');
+    writeFile(calc(), 'class P {\n  int A(bool b) => b ? 1 : 2;\n  int B() => 3;\n  int C() => 4;\n}\n');
+    git(dir, 'add', '-A');
+  });
+
+  it('no scanner, nothing sent: incremental build, one dotnet test with coverlet, the gate threshold from the server, the formula locally', async () => {
+    const server = server2026();
+    const procs = coverageProcesses();
+    const { run, steps } = await analyze('coverage', server, procs);
+    const result = await run;
+    expect(steps).toEqual(['server', 'git', 'tools', 'build', 'test', 'results']);
+    expect(procs.calls.some((c) => c.args.includes('sonarscanner') || c.args.includes('begin') || c.args.includes('end'))).toBe(false);
+    expect(procs.argsOf('build')).toEqual([['build', solution, '--no-restore', '-nologo']]);
+    expect(procs.argsOf('test')[0]).toEqual(expect.arrayContaining(['--collect', 'XPlat Code Coverage;Format=opencover']));
+    expect(procs.calls.find((c) => c.args.includes('test'))?.env?.SONARQUBE_SCANNER_PARAMS).toBeUndefined();
+    expect(server.calls('/api/ce/task')).toHaveLength(0);
+    expect(server.calls('/api/qualitygates/show')).toHaveLength(1);
+    // New lines 1-4 (and 5, a brace without a sequence point): 3 of 4 lines, 1 of 2 conditions -> 4/6.
+    expect(result.local?.counts).toEqual({ coverableLines: 4, coveredLines: 3, conditions: 2, coveredConditions: 1 });
+    expect(result.local?.verdict).toEqual({ status: 'ignored', conditions: [{ metric: 'new_coverage', threshold: 80, actualTenths: 667, passed: false, needed: 1 }] });
+    expect(result.local?.files[0].metrics.uncoveredLines).toEqual([4]);
+    expect(result.local?.policy.gateName).toBe('Sonar way');
+    expect(result.tests).toEqual({ total: 5, passed: 5, failed: 0, skipped: 0 });
+    expect(fs.existsSync(path.join(dir, '.sonarqube'))).toBe(false);
+    const reportDir = procs.argsOf('test')[0][procs.argsOf('test')[0].indexOf('--results-directory') + 1];
+    expect(fs.existsSync(reportDir)).toBe(false);
+
+    // Small-change rule off: failed. The policy is reused (no server calls for it).
+    const policy = { ...result.local!.policy, ignoreSmallChanges: false };
+    const second = await (await analyze('coverage', server, coverageProcesses(), { policy })).run;
+    expect(second.local?.verdict.status).toBe('failed');
+    expect(server.calls('/api/qualitygates/show')).toHaveLength(1);
+  });
+
+  it('works on a Community server and needs coverlet', async () => {
+    const community = server2026({ '/api/navigation/global': json({ edition: 'community' }) });
+    expect((await (await analyze('coverage', community, coverageProcesses())).run).local).toBeDefined();
+    writeFile(path.join(dir, 'tests', 'SmellSample.Tests', 'SmellSample.Tests.csproj'), '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="xunit" Version="2.9.0" /></ItemGroup></Project>');
+    await expect((await analyze('coverage', server2026(), coverageProcesses())).run).rejects.toMatchObject({ code: 'localCoverageUnavailable' });
   });
 });
 

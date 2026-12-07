@@ -91,9 +91,11 @@ export function presentError(error: ForeshockError): ErrorPresentation {
       return { message: vscode.l10n.t('Cancelled.'), actions: [] };
     case 'busy':
       return { message: vscode.l10n.t('A Foreshock run is already in progress.'), actions: [] };
-    case 'cacheLocked':
+    case 'gitMissing':
+      return { message: vscode.l10n.t('git was not found. Install git and make sure it is on PATH, then restart VS Code.'), actions: ['showOutput'] };
+    case 'localCoverageUnavailable':
       return {
-        message: vscode.l10n.t('Another Foreshock run (process {0}, probably another VS Code window) is using the coverage cache of this solution. Wait for it to finish, or delete {1} if no such run exists.', a[0] ?? '?', a[1] ?? ''),
+        message: vscode.l10n.t('The local coverage check needs coverlet.collector in your test projects (the default in dotnet test templates). Add the package, or use Full Analysis, which also works with dotnet-coverage.'),
         actions: ['showOutput'],
       };
     default:

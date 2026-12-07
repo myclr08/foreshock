@@ -7,16 +7,25 @@
 //   npm run test:live
 //
 // Optional: FORESHOCK_SONAR_NOSCAN_TOKEN (a token without Execute Analysis: expects that error),
-// FORESHOCK_BASE_BRANCH (default master), FORESHOCK_LIVE_INCREMENTAL=1 (incremental coverage: adds a
-// test to FORESHOCK_LIVE_TEST_FILE in the sample repository, so use a scratch copy). On a Community server (no pull request analysis) the
-// runs analyze without pull request parameters, which replaces the project's main analysis: use a
-// throwaway project.
+// FORESHOCK_BASE_BRANCH (default master), FORESHOCK_SCANNER_PATH, FORESHOCK_LIVE_VERBOSE=1.
+// These change the sample repository (commits, staged files), so point FORESHOCK_SAMPLE_REPO at a
+// scratch copy of the sample repository (scripts/dev-sonar/make-sample-repo.sh builds one):
+//   FORESHOCK_LIVE_STAGED=1            stages a change and runs all three commands: `end` on the
+//                                      detached snapshot, the repository identical afterwards, the
+//                                      server records the branch HEAD as the revision;
+//   FORESHOCK_LIVE_COVERAGE_COMPARE=1  compares the local new-code coverage with the server's: two
+//                                      main branch analyses, the first set as the project's new code
+//                                      baseline (needs FORESHOCK_SONAR_ADMIN_AUTH=<user>:<password>
+//                                      of a project administrator), so new code = the commit in
+//                                      between; the baseline is unset again afterwards.
+// On a Community server (no pull request analysis) the scanner runs analyze without pull request
+// parameters, which replaces the project's main analysis: use a throwaway project.
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 import { runAnalysis, type RunInput, type RunSettings } from '../../src/core/analysis';
 import { ForeshockError } from '../../src/core/errors';
-import { clearCoverageCache } from '../../src/core/incrementalCoverage';
 import { MemoryLogger } from '../../src/core/logger';
 import { runProcess } from '../../src/core/processRunner';
 import { findSolutions } from '../../src/core/solution';
@@ -24,8 +33,9 @@ import { SonarClient } from '../../src/core/sonarClient';
 
 const env = process.env;
 const enabled = !!(env.FORESHOCK_SONAR_URL && env.FORESHOCK_SONAR_TOKEN && env.FORESHOCK_SONAR_PROJECT && env.FORESHOCK_SAMPLE_REPO);
+const repo = env.FORESHOCK_SAMPLE_REPO ?? '';
 
-const settings: RunSettings = {
+const baseSettings: RunSettings = {
   baseBranch: env.FORESHOCK_BASE_BRANCH || 'master',
   pullRequestKey: '',
   dotnetPath: 'dotnet',
@@ -37,9 +47,18 @@ const settings: RunSettings = {
   tokenTransport: 'environment',
   analysisTimeoutSeconds: 600,
   keepScannerFiles: false,
+  includeChanges: 'staged',
 };
 
-async function live(kind: RunInput['kind'], token: string, forcePullRequest = false, incremental?: RunInput['incremental']) {
+interface LiveOptions {
+  token?: string;
+  forcePullRequest?: boolean;
+  settings?: Partial<RunSettings>;
+  allLinesNew?: boolean;
+}
+
+async function live(kind: RunInput['kind'], options: LiveOptions = {}) {
+  const token = options.token ?? env.FORESHOCK_SONAR_TOKEN!;
   const logger = new MemoryLogger((line) => {
     if (env.FORESHOCK_LIVE_VERBOSE) {
       console.log(line);
@@ -47,10 +66,18 @@ async function live(kind: RunInput['kind'], token: string, forcePullRequest = fa
   });
   const client = new SonarClient({ serverUrl: env.FORESHOCK_SONAR_URL!, token, logger });
   const edition = (await client.serverInfo()).edition;
-  const solution = findSolutions(env.FORESHOCK_SAMPLE_REPO!)[0];
+  const solution = findSolutions(repo)[0];
   expect(solution, 'a solution in FORESHOCK_SAMPLE_REPO').toBeDefined();
   const result = await runAnalysis(
-    { kind, solution, projectKey: env.FORESHOCK_SONAR_PROJECT!, token, settings, withoutPullRequest: edition === 'community' && !forcePullRequest, incremental },
+    {
+      kind,
+      solution,
+      projectKey: env.FORESHOCK_SONAR_PROJECT!,
+      token,
+      settings: { ...baseSettings, ...options.settings },
+      withoutPullRequest: edition === 'community' && !options.forcePullRequest,
+      allLinesNew: options.allLinesNew,
+    },
     { client, runProcess, logger, onOutput: (line) => logger.debug(line) },
     new AbortController().signal,
   ).catch((error: unknown) => {
@@ -60,14 +87,65 @@ async function live(kind: RunInput['kind'], token: string, forcePullRequest = fa
     throw error;
   });
   expect(logger.text).not.toContain(token);
-  return { result, logger, edition };
+  return { result, logger, edition, client };
 }
 
+function git(...args: string[]): string {
+  const result = spawnSync('git', ['-c', 'user.name=Foreshock Live', '-c', 'user.email=live@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+    cwd: repo,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  });
+  if (result.status !== 0) {
+    throw new Error(`git ${args.join(' ')}: ${result.stderr}`);
+  }
+  return result.stdout.trim();
+}
+
+/** Everything the snapshot must leave as it was. */
+function repositoryState() {
+  const gitDir = git('rev-parse', '--absolute-git-dir');
+  return {
+    head: git('rev-parse', 'HEAD'),
+    ref: git('symbolic-ref', 'HEAD'),
+    status: git('status', '--porcelain=v2', '--untracked-files=all'),
+    cached: git('diff', '--cached'),
+    stash: git('stash', 'list'),
+    refs: git('for-each-ref', '--format=%(refname) %(objectname)'),
+    index: fs.readFileSync(path.join(gitDir, 'index')).toString('base64'),
+  };
+}
+
+/** The revision the server recorded for the project's latest analysis (main branch). */
+async function lastRevision(client: SonarClient): Promise<string | undefined> {
+  const page = await client.getJson<{ analyses?: { revision?: string }[] }>('/api/project_analyses/search', { project: env.FORESHOCK_SONAR_PROJECT!, ps: 1 });
+  return page.analyses?.[0]?.revision;
+}
+
+/** A Web API call as a project administrator (new code baseline of the comparison). */
+async function admin(method: 'POST', apiPath: string, params: Record<string, string>): Promise<void> {
+  const response = await fetch(`${env.FORESHOCK_SONAR_URL}${apiPath}`, {
+    method,
+    headers: { Authorization: `Basic ${Buffer.from(env.FORESHOCK_SONAR_ADMIN_AUTH ?? '').toString('base64')}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(params).toString(),
+  });
+  expect(response.status, `${apiPath}: ${await response.text()}`).toBeLessThan(300);
+}
+
+/** Inserts `text` before the last closing brace of a C# file (the end of its class). */
+function insertBeforeLastBrace(file: string, text: string): void {
+  const source = fs.readFileSync(file, 'utf8');
+  const end = source.lastIndexOf('}');
+  fs.writeFileSync(file, `${source.slice(0, end)}${text}${source.slice(end)}`);
+}
+
+const COMPARED = ['new_coverage', 'new_lines_to_cover', 'new_uncovered_lines', 'new_conditions_to_cover', 'new_uncovered_conditions', 'coverage', 'lines_to_cover', 'uncovered_lines', 'conditions_to_cover', 'uncovered_conditions'];
+
 describe.skipIf(!enabled)('live SonarQube', () => {
-  it('Analyze Changes', async () => {
-    const { result, edition } = await live('smells', env.FORESHOCK_SONAR_TOKEN!);
+  it('Analyze Code Smells', async () => {
+    const { result, edition } = await live('smells');
     console.log(`smells: ${result.issueTotal} code smells on ${edition} ${result.server.version?.raw} in ${result.durationMs} ms`);
-    expect(result.task.status).toBe('SUCCESS');
+    expect(result.task?.status).toBe('SUCCESS');
     for (const issue of result.issues) {
       expect(issue.localPath, issue.path).toBeDefined();
       expect(path.isAbsolute(issue.localPath!)).toBe(true);
@@ -75,10 +153,10 @@ describe.skipIf(!enabled)('live SonarQube', () => {
     expect(result.gate).toBeUndefined();
   });
 
-  it('Run Tests & Check Quality Gate', async () => {
-    const { result } = await live('gate', env.FORESHOCK_SONAR_TOKEN!);
-    console.log(`gate: ${result.gate?.status}, ${JSON.stringify(result.measures)}, tests ${JSON.stringify(result.tests)}, coverage ${result.coverageTool}`);
-    expect(result.task.status).toBe('SUCCESS');
+  it('Full Analysis', async () => {
+    const { result } = await live('full');
+    console.log(`full: gate ${result.gate?.status}, ${JSON.stringify(result.measures)}, tests ${JSON.stringify(result.tests)}, coverage ${result.coverageTool}, ${result.durationMs} ms`);
+    expect(result.task?.status).toBe('SUCCESS');
     expect(result.gate).toBeDefined();
     expect(result.coverageTool).not.toBe('none');
     expect(result.warnings.filter((w) => w.startsWith('No coverage report'))).toEqual([]);
@@ -86,37 +164,102 @@ describe.skipIf(!enabled)('live SonarQube', () => {
     expect(Number(result.measures?.coverage)).toBeGreaterThan(0);
   });
 
-  it.skipIf(!env.FORESHOCK_LIVE_INCREMENTAL || !env.FORESHOCK_LIVE_TEST_FILE)('incremental coverage: only the new test runs, the server measures equal a forced full run', async () => {
-    const solution = findSolutions(env.FORESHOCK_SAMPLE_REPO!)[0];
-    clearCoverageCache(solution);
-    const token = env.FORESHOCK_SONAR_TOKEN!;
-    const coverage = (m?: Record<string, string>) => ({ coverage: m?.coverage, new_coverage: m?.new_coverage, new_lines_to_cover: m?.new_lines_to_cover, new_uncovered_lines: m?.new_uncovered_lines, new_uncovered_conditions: m?.new_uncovered_conditions });
-    const timing = (r: { durationMs: number; steps: { step: string; durationMs: number }[] }) => `${r.durationMs} ms total, test step ${r.steps.find((s) => s.step === 'test')?.durationMs} ms`;
+  it('Run Tests & Check Coverage (local): no scanner, the gate threshold from the server', async () => {
+    const { result } = await live('coverage');
+    console.log(`coverage (local): ${JSON.stringify(result.local?.counts)} -> ${result.local?.verdict.status} ${JSON.stringify(result.local?.verdict.conditions)}, gate ${result.local?.policy.gateName}, tests ${JSON.stringify(result.tests)}, ${result.durationMs} ms`);
+    expect(result.task).toBeUndefined();
+    expect(result.local?.policy.gateName).toBeTruthy();
+    expect(result.local?.reportCount).toBeGreaterThan(0);
+    expect(fs.existsSync(path.join(path.dirname(result.solution), '.sonarqube'))).toBe(false);
+  });
 
-    const first = (await live('gate', token, false, { full: false })).result;
-    expect(first.incremental?.mode).toBe('full');
-    console.log(`run 1 (empty cache, full): ${JSON.stringify(coverage(first.measures))}, tests ${JSON.stringify(first.tests)}, ${timing(first)}`);
-
-    const testFile = path.resolve(env.FORESHOCK_SAMPLE_REPO!, env.FORESHOCK_LIVE_TEST_FILE!);
-    const original = fs.readFileSync(testFile, 'utf8');
-    const last = original.lastIndexOf('}');
-    fs.writeFileSync(testFile, `${original.slice(0, last)}\n    [Fact]\n    public void Europe_light_parcel_cost() =>\n        Assert.Equal(11m, ShippingRules.Cost(Region.Europe, 0.5m, false, false, 1));\n${original.slice(last)}`);
+  it.skipIf(!env.FORESHOCK_LIVE_STAGED)('staged change: end runs on the detached snapshot, the repository is identical afterwards', async () => {
+    const file = path.join(repo, 'src', 'SmellSample', 'TextUtils.cs');
+    const original = fs.readFileSync(file, 'utf8');
+    insertBeforeLastBrace(file, '\n    public static int StagedHelper(int value)\n    {\n        int unused = 42;\n        return value > 10 ? value : -value;\n    }\n');
+    git('add', '--', file);
     try {
-      const second = (await live('gate', token, false, { full: false })).result;
-      console.log(`run 2 (one new test, incremental): ${JSON.stringify(coverage(second.measures))}, tests ${JSON.stringify(second.tests)}, ${timing(second)}`);
-      console.log(`  plan: ${second.incremental?.projects.map((p) => `${p.name}=${p.action}`).join(', ')}`);
-      expect(second.incremental?.mode).toBe('incremental');
-      expect(second.incremental?.projects.filter((p) => p.action === 'runNewTests').map((p) => p.newTests)).toEqual([[expect.stringMatching(/Europe_light_parcel_cost$/)]]);
-      expect(second.incremental?.projects.filter((p) => p.action !== 'reuse' && p.action !== 'runNewTests')).toEqual([]);
-      expect(second.tests?.total).toBe(1);
-
-      const full = (await live('gate', token, false, { full: true })).result;
-      console.log(`run 3 (same state, forced full): ${JSON.stringify(coverage(full.measures))}, tests ${JSON.stringify(full.tests)}, ${timing(full)}`);
-      expect(full.incremental?.mode).toBe('full');
-      expect(coverage(second.measures)).toEqual(coverage(full.measures));
-      expect(Number(second.measures?.coverage)).toBeGreaterThan(Number(first.measures?.coverage));
+      const before = repositoryState();
+      for (const kind of ['smells', 'full', 'coverage'] as const) {
+        const { result, logger, client } = await live(kind);
+        expect(repositoryState()).toEqual(before);
+        if (kind === 'coverage') {
+          const textUtils = result.local?.files.find((f) => f.relativePath.endsWith('TextUtils.cs'));
+          console.log(`staged/coverage (local): ${JSON.stringify(result.local?.counts)}; TextUtils.cs uncovered ${textUtils?.metrics.uncoveredLines.join(',')}, partial ${JSON.stringify(textUtils?.metrics.partialLines)}; ${result.durationMs} ms`);
+          expect(textUtils).toBeDefined();
+          continue;
+        }
+        expect(result.task?.status).toBe('SUCCESS');
+        expect(result.snapshot).toEqual({ mode: 'staged', files: 1 });
+        expect(logger.text).toMatch(/Snapshot [0-9a-f]{40} \(staged\) checked out detached/);
+        expect(logger.text).toMatch(/scanner end exited with code 0/);
+        expect(logger.text).toMatch(/HEAD restored: refs\/heads\//);
+        const revision = await lastRevision(client);
+        console.log(`staged/${kind}: end OK on the snapshot, server revision ${revision} (HEAD ${before.head}), ${result.issueTotal} code smells, ${result.durationMs} ms`);
+        expect(revision).toBe(before.head);
+      }
     } finally {
-      fs.writeFileSync(testFile, original);
+      git('reset', '-q', '--', file);
+      fs.writeFileSync(file, original);
+    }
+  });
+
+  it.skipIf(!env.FORESHOCK_LIVE_COVERAGE_COMPARE || !env.FORESHOCK_SONAR_ADMIN_AUTH)("the local new-code coverage equals the server's for the same changed lines", async () => {
+    const project = env.FORESHOCK_SONAR_PROJECT!;
+    const startBranch = git('symbolic-ref', '--short', 'HEAD');
+    const branch = `foreshock-compare-${Date.now()}`;
+    git('switch', '-q', '-c', branch, baseSettings.baseBranch);
+    try {
+      // Analysis A: the base code, set as the new code baseline.
+      const { result: baseline } = await live('smells', { settings: { includeChanges: 'committed' } });
+      await admin('POST', '/api/new_code_periods/set', { project, type: 'SPECIFIC_ANALYSIS', value: baseline.task!.analysisId! });
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      // One commit after A: a new method with branches, partly tested.
+      insertBeforeLastBrace(
+        path.join(repo, 'src', 'SmellSample', 'PriceCalculator.cs'),
+        '\n    public static decimal Discount(decimal amount, bool member, bool coupon)\n    {\n        if (member && amount > 100m)\n        {\n            return amount * 0.9m;\n        }\n        if (coupon || amount > 500m)\n        {\n            return amount - 5m;\n        }\n        return amount;\n    }\n',
+      );
+      insertBeforeLastBrace(path.join(repo, 'tests', 'SmellSample.Tests', 'PriceCalculatorTests.cs'), '\n    [Fact]\n    public void Member_discount() => Assert.Equal(180m, PriceCalculator.Discount(200m, true, false));\n');
+      git('commit', '-q', '-am', 'discount');
+
+      // Analysis B: new code = the lines changed after A = the commit.
+      const { result: server, client } = await live('full', { settings: { includeChanges: 'committed' } });
+      const measures = Object.fromEntries(await client.pullRequestMeasures(project, undefined, COMPARED));
+      const { result: local } = await live('coverage', { settings: { includeChanges: 'committed' } });
+      const { result: overall } = await live('coverage', { settings: { includeChanges: 'committed' }, allLinesNew: true });
+      const n = local.local!.counts;
+      const o = overall.local!.counts;
+      const tenths = (covered: number, total: number) => Number((2000n * BigInt(covered) + BigInt(total)) / (2n * BigInt(total))) / 10;
+      const localNew = {
+        new_coverage: tenths(n.coveredLines + n.coveredConditions, n.coverableLines + n.conditions),
+        new_lines_to_cover: n.coverableLines,
+        new_uncovered_lines: n.coverableLines - n.coveredLines,
+        new_conditions_to_cover: n.conditions,
+        new_uncovered_conditions: n.conditions - n.coveredConditions,
+      };
+      const localOverall = {
+        coverage: tenths(o.coveredLines + o.coveredConditions, o.coverableLines + o.conditions),
+        lines_to_cover: o.coverableLines,
+        uncovered_lines: o.coverableLines - o.coveredLines,
+        conditions_to_cover: o.conditions,
+        uncovered_conditions: o.conditions - o.coveredConditions,
+      };
+      const serverNew = Object.fromEntries(Object.keys(localNew).map((k) => [k, Number(measures[k] ?? NaN)]));
+      const serverOverall = Object.fromEntries(Object.keys(localOverall).map((k) => [k, Number(measures[k] ?? NaN)]));
+      console.log(`compare new code: local ${JSON.stringify(localNew)} server ${JSON.stringify(serverNew)} (server gate ${server.gate?.status}; local verdict ${local.local?.verdict.status})`);
+      console.log(`compare overall:  local ${JSON.stringify(localOverall)} server ${JSON.stringify(serverOverall)}`);
+      expect(localNew).toEqual(serverNew);
+      expect(localOverall).toEqual(serverOverall);
+      // The verdict too: the server skips coverage conditions on small changes, so does the local rule.
+      expect(local.local!.verdict.status === 'ignored').toBe(server.gate!.ignoredConditions);
+      const condition = server.gate!.conditions.find((c) => c.metricKey === 'new_coverage');
+      if (condition && !server.gate!.ignoredConditions) {
+        expect(local.local!.verdict.status).toBe(condition.status === 'OK' ? 'passed' : 'failed');
+      }
+    } finally {
+      await admin('POST', '/api/new_code_periods/unset', { project });
+      git('checkout', '-q', '-f', startBranch);
+      git('branch', '-q', '-D', branch);
     }
   });
 
@@ -125,12 +268,12 @@ describe.skipIf(!enabled)('live SonarQube', () => {
     if ((await client.serverInfo()).edition !== 'community') {
       return;
     }
-    const error = await live('smells', env.FORESHOCK_SONAR_TOKEN!, true).catch((e: unknown) => e);
+    const error = await live('smells', { forcePullRequest: true }).catch((e: unknown) => e);
     expect((error as ForeshockError).code).toBe('communityEdition');
   });
 
   it.skipIf(!env.FORESHOCK_SONAR_NOSCAN_TOKEN)('reports a token without Execute Analysis', async () => {
-    const error = await live('smells', env.FORESHOCK_SONAR_NOSCAN_TOKEN!).catch((e: unknown) => e);
+    const error = await live('smells', { token: env.FORESHOCK_SONAR_NOSCAN_TOKEN! }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ForeshockError);
     expect((error as ForeshockError).code).toBe('noExecuteAnalysis');
   });

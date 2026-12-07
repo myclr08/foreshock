@@ -1,5 +1,6 @@
 // Runs inside the VS Code extension host (see runTest.mjs). Plain assertions, no test framework.
 import * as assert from 'assert';
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as http from 'http';
 import type { AddressInfo } from 'net';
@@ -12,6 +13,12 @@ const workspace = process.env.FORESHOCK_IT_WORKSPACE!;
 const fixtures = process.env.FORESHOCK_IT_FIXTURES!;
 const TOKEN = 'squ_integration_test_token_0123456789';
 const recorded = (file: string) => fs.readFileSync(path.join(fixtures, 'sonar', '26.2', file), 'utf8');
+
+function git(...args: string[]): string {
+  const result = spawnSync('git', ['-c', 'user.name=Foreshock IT', '-c', 'user.email=it@example.invalid', ...args], { cwd: workspace, encoding: 'utf8' });
+  assert.strictEqual(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
 
 async function step(name: string, body: () => Promise<void>): Promise<void> {
   const started = Date.now();
@@ -28,6 +35,8 @@ function startServer(): Promise<{ url: string; requests: string[]; close: () => 
     '/api/authentication/validate': () => JSON.stringify({ valid: true }),
     '/api/navigation/global': () => JSON.stringify({ edition: 'enterprise' }),
     '/api/settings/values': () => recorded('settings-mode.json'),
+    '/api/qualitygates/get_by_project': () => recorded('qualitygates-get-by-project.json'),
+    '/api/qualitygates/show': () => recorded('qualitygates-show.json'),
     '/api/components/show': () => JSON.stringify({ component: { key: 'foreshock-sample' } }),
     '/api/ce/task': () => recorded('ce-task.json'),
     '/api/issues/search': () => recorded('issues-search.json'),
@@ -37,7 +46,7 @@ function startServer(): Promise<{ url: string; requests: string[]; close: () => 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
     requests.push(`${url.pathname}${url.search}`);
-    const route = routes[url.pathname];
+    const route = url.pathname === '/api/settings/values' && !url.search.includes('multi-quality-mode') ? () => recorded('settings-values-coverage.json') : routes[url.pathname];
     const authenticated = req.headers.authorization === `Bearer ${TOKEN}`;
     if (!route) {
       res.writeHead(404, { 'content-type': 'application/json' }).end('{"errors":[{"msg":"not found"}]}');
@@ -70,9 +79,15 @@ function fakeDotnet(calls: string[][]): ProcessRunner {
       fs.writeFileSync(file, recorded('report-task.txt'));
     } else if (options.args.includes('test')) {
       output = 'Passed!  - Failed:     0, Passed:     5, Skipped:     0, Total:     5, Duration: 1 s - SmellSample.Tests.dll (net8.0)';
+      // PriceCalculator.cs lines 1-25 are code; the tests run lines 1-15.
       const results = options.args[options.args.indexOf('--results-directory') + 1];
+      const file = path.join(workspace, 'src', 'SmellSample', 'PriceCalculator.cs');
+      const points = Array.from({ length: 25 }, (_, i) => `<SequencePoint vc="${i < 15 ? 1 : 0}" sl="${i + 1}" fileid="1" />`).join('');
       fs.mkdirSync(path.join(results, 'x'), { recursive: true });
-      fs.writeFileSync(path.join(results, 'x', 'coverage.opencover.xml'), '<CoverageSession/>');
+      fs.writeFileSync(
+        path.join(results, 'x', 'coverage.opencover.xml'),
+        `<CoverageSession><Modules><Module><Files><File uid="1" fullPath="${file}" /></Files><Classes><Class><Methods><Method><Name>M</Name><FileRef uid="1" /><SequencePoints>${points}</SequencePoints></Method></Methods></Class></Classes></Module></Modules></CoverageSession>`,
+      );
     }
     for (const line of output.split('\n')) {
       options.onLine?.(line, 'stdout');
@@ -93,8 +108,7 @@ export async function run(): Promise<void> {
       'foreshock.disconnect',
       'foreshock.analyzeChanges',
       'foreshock.runTestsAndCheckGate',
-      'foreshock.runAllTestsAndCheckGate',
-      'foreshock.clearCoverageCache',
+      'foreshock.fullAnalysis',
       'foreshock.cancel',
       'foreshock.selectProject',
       'foreshock.selectSolution',
@@ -121,7 +135,7 @@ export async function run(): Promise<void> {
       assert.ok(!settings.includes(TOKEN));
     });
 
-    await step('Analyze Changes: code smells in the view, the Problems panel and the status bar; no gate', async () => {
+    await step('Analyze Code Smells: code smells in the view, the Problems panel and the status bar; no gate', async () => {
       await vscode.commands.executeCommand('foreshock.analyzeChanges');
       const state = api.state();
       assert.strictEqual(state.lastError, undefined, state.lastError?.message);
@@ -154,54 +168,54 @@ export async function run(): Promise<void> {
       assert.ok(editor?.document.uri.fsPath.endsWith('PriceCalculator.cs'));
     });
 
-    await step('Run Tests & Check Quality Gate: coverage sent, gate with conditions', async () => {
+    await step('Run Tests & Check Coverage (local): no scanner, the figure against the gate threshold, files and lines', async () => {
+      // A staged change: 25 new code lines in PriceCalculator.cs.
+      const file = path.join(workspace, 'src', 'SmellSample', 'PriceCalculator.cs');
+      fs.writeFileSync(file, Array.from({ length: 40 }, (_, i) => (i < 25 ? `int f${i + 1};` : `// line ${i + 1}`)).join('\n') + '\n');
+      git('add', '-A');
       calls.length = 0;
+      server.requests.length = 0;
       await vscode.commands.executeCommand('foreshock.runTestsAndCheckGate');
       const state = api.state();
       assert.strictEqual(state.lastError, undefined, state.lastError?.message);
+      assert.ok(!calls.some((c) => c.includes('begin') || c.includes('end')), calls.map((c) => c.join(' ')).join('\n'));
+      assert.ok(calls.some((c) => c.includes('build') && !c.includes('--no-incremental')));
+      assert.deepStrictEqual(state.last?.local?.counts, { coverableLines: 25, coveredLines: 15, conditions: 0, coveredConditions: 0 });
+      const coverage = api.tree().find((n) => n.id === 'coverage')!;
+      assert.strictEqual(coverage.description, '60.0% — required ≥ 80.0% — FAILED (5 more lines to cover)');
+      const files = coverage.children!.find((c) => c.label === 'Files with new code')!;
+      const lines = files.children![0].children!;
+      assert.strictEqual(lines.length, 10);
+      assert.strictEqual(lines[0].label, 'Line 16: not covered');
+      await vscode.commands.executeCommand(lines[0].command!.command, ...(lines[0].command!.arguments ?? []));
+      assert.strictEqual(vscode.window.activeTextEditor?.selection.active.line, 15);
+      assert.ok(coverage.children!.some((c) => String(c.label).startsWith('Computed locally')));
+      assert.match(api.statusText(), /Coverage failed · 60\.0%/);
+      assert.ok(server.requests.some((r) => r.startsWith('/api/qualitygates/show?name=Sonar%20way')));
+      assert.ok(!server.requests.some((r) => r.startsWith('/api/ce/')));
+    });
+
+    await step('Full Analysis: a snapshot of the staged change around end, gate with conditions, HEAD restored', async () => {
+      calls.length = 0;
+      const head = git('rev-parse', 'HEAD');
+      await vscode.commands.executeCommand('foreshock.fullAnalysis');
+      const state = api.state();
+      assert.strictEqual(state.lastError, undefined, state.lastError?.message);
       assert.strictEqual(state.last?.gate?.status, 'ERROR');
+      assert.deepStrictEqual(state.last?.snapshot, { mode: 'staged', files: 1 });
+      assert.strictEqual(git('symbolic-ref', 'HEAD'), 'refs/heads/feature/smells');
+      assert.strictEqual(git('rev-parse', 'HEAD'), head);
       assert.ok(calls.find((c) => c.includes('begin'))!.some((a) => a.startsWith('/d:sonar.cs.opencover.reportsPaths=')));
+      assert.ok(calls.find((c) => c.includes('begin'))!.includes(`/d:sonar.scm.revision=${head}`));
       assert.ok(calls.some((c) => c.includes('test') && c.includes('--no-build')));
       const gate = api.tree().find((n) => n.label === 'Quality Gate')!;
       assert.strictEqual(gate.description, 'Failed');
       assert.ok(gate.children!.some((c) => c.label === 'Coverage on New Code' && c.description === '19.5% (required ≥ 80.0%)'));
       assert.match(api.statusText(), /Gate failed/);
-      // The first run fills the coverage cache: one dotnet test per test project.
-      assert.strictEqual(state.last?.incremental?.mode, 'full');
-      assert.ok(calls.some((c) => c.includes('test') && c.some((a) => a.endsWith('SmellSample.Tests.csproj'))));
-      assert.match(fs.readFileSync(path.join(workspace, '.foreshock', '.gitignore'), 'utf8'), /^\*$/m);
-      const summary = api.tree().find((n) => n.id === 'summary')!;
-      const testRun = summary.children!.find((c) => c.label === 'Test run')!;
-      assert.strictEqual(testRun.description, 'full — 1 project ran');
-      assert.deepStrictEqual(testRun.children!.map((c) => `${c.label}|${c.description}`).slice(0, 1), ['SmellSample.Tests|ran all tests (not cached)']);
+      assert.match(api.logText(), /HEAD restored: refs\/heads\/feature\/smells/);
     });
 
-    await step('a second test run is incremental: nothing changed, nothing runs, the cached report is sent', async () => {
-      calls.length = 0;
-      await vscode.commands.executeCommand('foreshock.runTestsAndCheckGate');
-      const state = api.state();
-      assert.strictEqual(state.lastError, undefined, state.lastError?.message);
-      assert.strictEqual(state.last?.incremental?.mode, 'incremental');
-      assert.ok(!calls.some((c) => c[0] === 'test'), calls.map((c) => c.join(' ')).join('\n'));
-      const reports = calls.find((c) => c.includes('begin'))!.find((a) => a.startsWith('/d:sonar.cs.opencover.reportsPaths='))!;
-      assert.match(reports, /\.foreshock\/cache\/runs\/[^,]+\/coverage\.opencover\.xml$/);
-      const summary = api.tree().find((n) => n.id === 'summary')!;
-      assert.strictEqual(summary.children!.find((c) => c.label === 'Test run')!.description, 'incremental — no project ran, 1 reused');
-      assert.match(api.statusText(), /Gate failed · .* · incremental/);
-      assert.match(api.logText(), /Coverage plan: SmellSample\.Tests: reuse cached coverage\./);
-    });
-
-    await step('Run All Tests ignores the cache; Clear Coverage Cache removes it', async () => {
-      calls.length = 0;
-      await vscode.commands.executeCommand('foreshock.runAllTestsAndCheckGate');
-      assert.strictEqual(api.state().last?.incremental?.fullReason, 'A full run was requested.');
-      assert.ok(calls.some((c) => c[0] === 'test'));
-      await vscode.commands.executeCommand('foreshock.clearCoverageCache');
-      assert.ok(!fs.existsSync(path.join(workspace, '.foreshock', 'cache')));
-      assert.match(api.logText(), /Coverage cache cleared/);
-    });
-
-    await step('a later Analyze Changes keeps the gate visible but marks it stale', async () => {
+    await step('a later Analyze Code Smells keeps the gate visible but marks it stale', async () => {
       await vscode.commands.executeCommand('foreshock.analyzeChanges');
       assert.strictEqual(api.state().gateStale, true);
       const gate = api.tree().find((n) => n.label === 'Quality Gate')!;

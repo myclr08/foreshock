@@ -1,17 +1,17 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { ResolvedIssue, RunKind, RunResultSummary, StepId } from '../core/analysis';
-import type { IncrementalProjectSummary } from '../core/incrementalCoverage';
+import { formatCoverage } from '../core/coverageMetrics';
 import { formatDuration } from '../core/logger';
-import { describeCondition, formatMeasure, severityOf } from '../core/presentation';
+import { describeCondition, describeLocalCondition, formatMeasure, severityOf } from '../core/presentation';
 import { stepLabel } from './messages';
 
 export interface ViewState {
-  /** The last completed run of either kind. */
+  /** The last completed run of any kind. */
   last?: RunResultSummary;
-  /** The last completed "Run Tests & Check Quality Gate" run. */
+  /** The last completed Full Analysis (the server's quality gate). */
   lastGate?: RunResultSummary;
-  /** A later "Analyze Changes" replaced that pull request analysis (and its coverage) on the server. */
+  /** A later "Analyze Code Smells" replaced that pull request analysis (and its coverage) on the server. */
   gateStale?: boolean;
   lastError?: { kind: RunKind; message: string; at: number };
   running?: { kind: RunKind; step?: StepId; index?: number; count?: number };
@@ -31,7 +31,29 @@ export interface Node {
 }
 
 export function kindLabel(kind: RunKind): string {
-  return kind === 'gate' ? vscode.l10n.t('Run Tests & Check Quality Gate') : vscode.l10n.t('Analyze Changes');
+  switch (kind) {
+    case 'coverage':
+      return vscode.l10n.t('Run Tests & Check Coverage (local)');
+    case 'full':
+      return vscode.l10n.t('Full Analysis (Code Smells + Coverage + Quality Gate)');
+    default:
+      return vscode.l10n.t('Analyze Code Smells');
+  }
+}
+
+/** Persisted state of 0.2 ("gate" runs were full analyses). */
+export function migrateViewState(state: ViewState): ViewState {
+  const fix = (result: RunResultSummary | undefined) => {
+    if (result && (result.kind as string) === 'gate') {
+      result.kind = 'full';
+    }
+  };
+  fix(state.last);
+  fix(state.lastGate);
+  if (state.lastError && (state.lastError.kind as string) === 'gate') {
+    state.lastError.kind = 'full';
+  }
+  return state;
 }
 
 function time(at: number): string {
@@ -66,75 +88,123 @@ export function gateStatusLabel(status: string): string {
   }
 }
 
-function projectActionLabel(project: IncrementalProjectSummary): string {
-  switch (project.action) {
-    case 'reuse':
-      return vscode.l10n.t('reused cached coverage');
-    case 'runNewTests':
-      return vscode.l10n.t('ran new tests only');
-    case 'rerunProject':
-      return project.escalated ? vscode.l10n.t('ran all tests (the filtered run was not enough)') : vscode.l10n.t('ran all tests');
-    case 'runNewProject':
-      return vscode.l10n.t('ran all tests (not cached)');
-  }
-}
-
-/** "incremental — 1 project ran (3 new tests), 1 reused" for a gate run; undefined for other runs. */
-export function testRunDescription(result: RunResultSummary): string | undefined {
-  const summary = result.incremental;
-  if (!summary) {
-    return result.incrementalUnavailable ? vscode.l10n.t('full run of the solution') : undefined;
-  }
-  const ran = summary.projects.filter((p) => p.action !== 'reuse');
-  const reused = summary.projects.length - ran.length;
-  const newTests = ran.filter((p) => p.action === 'runNewTests').reduce((n, p) => n + (p.newTests?.length ?? 0), 0);
-  let text = ran.length === 0 ? vscode.l10n.t('no project ran') : ran.length === 1 ? vscode.l10n.t('1 project ran') : vscode.l10n.t('{0} projects ran', ran.length);
-  if (newTests > 0) {
-    text += ` (${newTests === 1 ? vscode.l10n.t('1 new test') : vscode.l10n.t('{0} new tests', newTests)})`;
-  }
-  if (summary.mode === 'full') {
-    return `${vscode.l10n.t('full')} — ${text}`;
-  }
-  return `${vscode.l10n.t('incremental')} — ${text}, ${vscode.l10n.t('{0} reused', reused)}`;
-}
-
-function testRunNode(result: RunResultSummary): Node | undefined {
-  const description = testRunDescription(result);
-  if (!description) {
+/** "78.3% — required ≥ 85.0% — FAILED (12 more lines to cover)" for a local coverage run. */
+export function localCoverageDescription(result: RunResultSummary): string | undefined {
+  const local = result.local;
+  if (!local) {
     return undefined;
   }
-  const summary = result.incremental;
-  if (!summary) {
-    return { label: vscode.l10n.t('Test run'), description, tooltip: vscode.l10n.t('Incremental coverage was not used: {0}.', result.incrementalUnavailable ?? ''), icon: icon('run-all') };
-  }
-  const children: Node[] = summary.projects.map((project) => {
-    const lines = [project.reason, ...(project.newTests ?? []).map((t) => `+ ${t}`)];
-    if (project.tests) {
-      lines.push(vscode.l10n.t('{0} passed, {1} failed, {2} skipped', project.tests.passed, project.tests.failed, project.tests.skipped));
+  const primary = local.verdict.conditions.find((c) => c.metric === 'new_coverage') ?? local.verdict.conditions[0];
+  const figure = formatCoverage(local.counts);
+  switch (local.verdict.status) {
+    case 'noRule':
+      return `${figure} — ${vscode.l10n.t('no coverage rule in the quality gate')}`;
+    case 'noValue':
+      return `${figure} — ${vscode.l10n.t('no new lines to cover')}`;
+    case 'ignored':
+      return `${figure} — ${vscode.l10n.t('required {0}', describeLocalCondition(primary).required)} — ${vscode.l10n.t('ignored: small change')}`;
+    case 'passed':
+      return `${describeLocalCondition(primary).actual} — ${vscode.l10n.t('required {0}', describeLocalCondition(primary).required)} — ${vscode.l10n.t('PASSED')}`;
+    default: {
+      const failing = local.verdict.conditions.find((c) => !c.passed) ?? primary;
+      const view = describeLocalCondition(failing);
+      const more = failing.needed === 1 ? vscode.l10n.t('1 more line to cover') : vscode.l10n.t('{0} more lines to cover', failing.needed);
+      return `${view.actual} — ${vscode.l10n.t('required {0}', view.required)} — ${vscode.l10n.t('FAILED')} (${more})`;
     }
-    if (project.problem) {
-      lines.push(project.problem);
-    }
-    return {
-      label: project.name,
-      description: project.action === 'runNewTests' && project.newTests ? `${projectActionLabel(project)} (${project.newTests.length})` : projectActionLabel(project),
-      tooltip: lines.join('\n'),
-      icon: project.problem ? icon('warning', 'list.warningForeground') : project.action === 'reuse' ? icon('history') : icon('beaker'),
-    };
-  });
-  for (const removed of summary.removed) {
-    children.push({ label: removed, description: vscode.l10n.t('removed from the solution: cached coverage dropped'), icon: icon('trash') });
   }
-  if (!summary.committed) {
-    children.push({ label: vscode.l10n.t('The coverage cache was not updated: the next run plans from the previous cache.'), icon: icon('info') });
-  }
+}
+
+function lineNode(file: string, line: number, label: string, warning: boolean): Node {
+  const position = new vscode.Range(line - 1, 0, line - 1, 0);
   return {
-    label: vscode.l10n.t('Test run'),
-    description,
-    tooltip: summary.fullReason ?? description,
-    icon: icon(summary.mode === 'incremental' ? 'history' : 'run-all'),
-    children,
+    label,
+    icon: warning ? icon('warning', 'list.warningForeground') : icon('circle-slash', 'testing.iconFailed'),
+    command: { command: 'vscode.open', title: vscode.l10n.t('Open'), arguments: [vscode.Uri.file(file), { selection: position, preview: true }] },
+  };
+}
+
+function localCoverageNode(result: RunResultSummary): Node | undefined {
+  const local = result.local;
+  if (!local) {
+    return undefined;
+  }
+  const c = local.counts;
+  const children: Node[] = [];
+  for (const condition of local.verdict.conditions) {
+    const view = describeLocalCondition(condition);
+    children.push({
+      label: view.name,
+      description: vscode.l10n.t('{0} (required {1})', view.actual, view.required) + (condition.needed > 0 ? ` · ${condition.needed === 1 ? vscode.l10n.t('1 more line to cover') : vscode.l10n.t('{0} more lines to cover', condition.needed)}` : ''),
+      icon: condition.actualTenths === undefined ? icon('circle-slash', 'list.warningForeground') : condition.passed ? icon('pass', 'testing.iconPassed') : icon('error', 'testing.iconFailed'),
+    });
+  }
+  if (local.verdict.status === 'noRule') {
+    children.push({
+      label: vscode.l10n.t('The quality gate has no condition on new-code coverage: no coverage rule applies.'),
+      tooltip: local.policy.otherCoverageConditions.length > 0 ? vscode.l10n.t('Not evaluated for pull requests: {0}', local.policy.otherCoverageConditions.join(', ')) : undefined,
+      icon: icon('info'),
+    });
+  }
+  if (local.verdict.status === 'ignored') {
+    children.push({
+      label: vscode.l10n.t('The server ignores coverage conditions for changes with fewer than 20 new lines of code (about {0} here).', local.newLinesOfCode),
+      tooltip: 'sonar.qualitygate.ignoreSmallChanges',
+      icon: icon('info'),
+    });
+  }
+  children.push(
+    {
+      label: vscode.l10n.t('New lines to cover'),
+      description: vscode.l10n.t('{0}, uncovered {1}', c.coverableLines, c.coverableLines - c.coveredLines),
+      icon: icon('symbol-ruler'),
+    },
+    {
+      label: vscode.l10n.t('New conditions to cover'),
+      description: vscode.l10n.t('{0}, uncovered {1}', c.conditions, c.conditions - c.coveredConditions),
+      icon: icon('git-compare'),
+    },
+  );
+  const files: Node[] = local.files.map((file) => ({
+    label: path.basename(file.path),
+    description: `${path.posix.dirname(file.relativePath) === '.' ? '' : `${path.posix.dirname(file.relativePath)} · `}${formatCoverage(file.metrics.counts)} · ${vscode.l10n.t('{0} uncovered', file.metrics.uncoveredLines.length)}`,
+    tooltip: file.relativePath,
+    resourceUri: vscode.Uri.file(file.path),
+    children: [
+      ...file.metrics.uncoveredLines.map((line) => lineNode(file.path, line, vscode.l10n.t('Line {0}: not covered', line), false)),
+      ...file.metrics.partialLines.map((p) => lineNode(file.path, p.line, vscode.l10n.t('Line {0}: {1} of {2} conditions covered', p.line, p.covered, p.total), true)),
+    ].sort((a, b) => Number(/\d+/.exec(a.label)?.[0]) - Number(/\d+/.exec(b.label)?.[0])),
     expanded: false,
+  }));
+  if (files.length > 0) {
+    children.push({ label: vscode.l10n.t('Files with new code'), description: String(files.length), icon: icon('files'), children: files, expanded: true });
+  }
+  const gate = local.policy.gateName ? vscode.l10n.t('quality gate "{0}" on the server', local.policy.gateName) : vscode.l10n.t('the quality gate could not be read');
+  children.push({ label: vscode.l10n.t('Threshold from'), description: gate, tooltip: local.policy.problem, icon: icon('server') });
+  const patterns = [
+    ...local.policy.exclusions.map((p) => `sonar.exclusions ${p}`),
+    ...local.policy.coverageExclusions.map((p) => `sonar.coverage.exclusions ${p}`),
+  ];
+  children.push({
+    label: vscode.l10n.t('Exclusions'),
+    description: patterns.length === 0 ? vscode.l10n.t('none') : vscode.l10n.t('{0} patterns, {1} new files excluded', patterns.length, local.excluded.length),
+    tooltip: [...patterns, ...local.excluded.map((e) => `${e.relativePath} (${e.pattern})`)].join('\n') || undefined,
+    icon: icon('filter'),
+  });
+  const mode = local.includeChanges === 'committed' ? vscode.l10n.t('committed changes') : local.includeChanges === 'staged' ? vscode.l10n.t('committed and staged changes') : vscode.l10n.t('all changes, untracked files included');
+  children.push({ label: vscode.l10n.t('New code'), description: mode, tooltip: `merge-base ${local.mergeBase}`, icon: icon('git-commit') });
+  children.push({
+    label: vscode.l10n.t('Computed locally with Sonar\'s formula; run Full Analysis for the server\'s own result.'),
+    icon: icon('info'),
+    command: { command: 'foreshock.fullAnalysis', title: vscode.l10n.t('Full Analysis (Code Smells + Coverage + Quality Gate)') },
+  });
+  const status = local.verdict.status;
+  return {
+    id: 'coverage',
+    label: vscode.l10n.t('New-code coverage'),
+    description: localCoverageDescription(result),
+    icon: status === 'failed' ? icon('error', 'testing.iconFailed') : status === 'passed' || status === 'ignored' ? icon('pass', 'testing.iconPassed') : icon('info'),
+    children,
+    expanded: true,
   };
 }
 
@@ -160,10 +230,6 @@ function summaryNode(state: ViewState): Node | undefined {
       icon: t.failed > 0 ? icon('error', 'testing.iconFailed') : icon('beaker'),
     });
   }
-  const testRun = testRunNode(last);
-  if (testRun) {
-    children.push(testRun);
-  }
   if (last.coverageTool) {
     children.push({ label: vscode.l10n.t('Coverage tool'), description: last.coverageTool, icon: icon('shield') });
   }
@@ -187,10 +253,10 @@ function gateNode(state: ViewState): Node {
     return {
       id: 'gate',
       label: vscode.l10n.t('Quality Gate'),
-      description: vscode.l10n.t('not evaluated: run tests to check the gate'),
-      tooltip: vscode.l10n.t('Analyze Changes sends no coverage, so the gate is only checked by Run Tests & Check Quality Gate.'),
+      description: vscode.l10n.t('not evaluated: run Full Analysis to check the gate'),
+      tooltip: vscode.l10n.t('Analyze Code Smells sends no coverage, so only Full Analysis checks the quality gate.'),
       icon: icon('circle-outline'),
-      command: { command: 'foreshock.runTestsAndCheckGate', title: vscode.l10n.t('Run Tests & Check Quality Gate') },
+      command: { command: 'foreshock.fullAnalysis', title: vscode.l10n.t('Full Analysis (Code Smells + Coverage + Quality Gate)') },
     };
   }
   const gate = gateRun.gate;
@@ -198,10 +264,10 @@ function gateNode(state: ViewState): Node {
   const children: Node[] = [];
   if (stale) {
     children.push({
-      label: vscode.l10n.t('Stale: a later Analyze Changes replaced this analysis (and its coverage) on the server.'),
-      tooltip: vscode.l10n.t('Run Tests & Check Quality Gate again for a current result.'),
+      label: vscode.l10n.t('Stale: a later Analyze Code Smells replaced this analysis (and its coverage) on the server.'),
+      tooltip: vscode.l10n.t('Run Full Analysis again for a current result.'),
       icon: icon('history', 'list.warningForeground'),
-      command: { command: 'foreshock.runTestsAndCheckGate', title: vscode.l10n.t('Run Tests & Check Quality Gate') },
+      command: { command: 'foreshock.fullAnalysis', title: vscode.l10n.t('Full Analysis (Code Smells + Coverage + Quality Gate)') },
     });
   }
   for (const condition of gate.conditions) {
@@ -225,6 +291,13 @@ function gateNode(state: ViewState): Node {
       label: vscode.l10n.t('New lines to cover'),
       description: vscode.l10n.t('{0}, uncovered {1}, coverage {2}', measures.new_lines_to_cover, measures.new_uncovered_lines ?? '—', formatMeasure('new_coverage', measures.new_coverage)),
       icon: icon('symbol-ruler'),
+    });
+  }
+  if (measures.new_conditions_to_cover !== undefined) {
+    children.push({
+      label: vscode.l10n.t('New conditions to cover'),
+      description: vscode.l10n.t('{0}, uncovered {1}', measures.new_conditions_to_cover, measures.new_uncovered_conditions ?? '—'),
+      icon: icon('git-compare'),
     });
   }
   if (gate.conditions.length === 0) {
@@ -323,13 +396,24 @@ export function buildTree(state: ViewState): Node[] {
   if (summary) {
     roots.push(summary);
   }
-  if (state.last) {
+  if (state.last?.kind === 'coverage') {
+    const coverage = localCoverageNode(state.last);
+    if (coverage) {
+      roots.push(coverage);
+    }
+    roots.push({
+      id: 'note',
+      label: vscode.l10n.t('Code smells are checked on the server: Analyze Code Smells or Full Analysis lists them.'),
+      icon: icon('info'),
+      command: { command: 'foreshock.analyzeChanges', title: vscode.l10n.t('Analyze Code Smells') },
+    });
+  } else if (state.last) {
     roots.push(gateNode(state));
     if (state.last.kind === 'smells') {
       roots.push({
         id: 'note',
-        label: vscode.l10n.t('Analyze Changes sends no coverage: run tests to check the gate.'),
-        tooltip: vscode.l10n.t('Both commands analyze the same pull request on the server, so the later run replaces the earlier one.'),
+        label: vscode.l10n.t('Analyze Code Smells sends no coverage: run Full Analysis to check the gate.'),
+        tooltip: vscode.l10n.t('Both scanner commands analyze the same pull request on the server, so the later run replaces the earlier one.'),
         icon: icon('info'),
       });
     }

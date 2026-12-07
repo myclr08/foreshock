@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
-import { chooseSolution, findSolutions, solutionProjects } from '../../src/core/solution';
+import { chooseSolution, findSolutions, parseSolutionText, projectNames, solutionProjects } from '../../src/core/solution';
 import { tempDir, writeFile } from './helpers';
 
 describe('solutions', () => {
@@ -47,5 +47,26 @@ describe('solutions', () => {
     } finally {
       cleanup();
     }
+  });
+
+  it('parses .sln entries (skipping solution folders) and .slnx projects inside folders, with either separator', () => {
+    const sln = [
+      'Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Lib", "src\\Lib\\Lib.csproj", "{1}"',
+      'EndProject',
+      'Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Solution Items", "Solution Items", "{2}"',
+      'EndProject',
+      'Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Lib.Tests", "tests/Lib.Tests/Lib.Tests.csproj", "{3}"',
+      'EndProject',
+      'Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Lib again", "src\\Lib\\Lib.csproj", "{4}"',
+      'EndProject',
+    ].join('\r\n');
+    const expected = [path.resolve('/w/src/Lib/Lib.csproj'), path.resolve('/w/tests/Lib.Tests/Lib.Tests.csproj')];
+    expect(parseSolutionText(path.resolve('/w/App.sln'), sln)).toEqual(expected);
+    const slnx = '<Solution>\n  <!-- <Project Path="old/Old.csproj" /> -->\n  <Folder Name="/src/">\n    <Project Path="src\\Lib\\Lib.csproj">\n      <Build Project="false" />\n    </Project>\n  </Folder>\n  <Project Path=\'tests/Lib.Tests/Lib.Tests.csproj\' />\n  <Project Path="docs/readme.md" />\n</Solution>';
+    expect(parseSolutionText(path.resolve('/w/App.SLNX'), slnx)).toEqual(expected);
+  });
+
+  it('collects project names for log redaction, without generic words', () => {
+    expect(projectNames([path.join('/w', 'src', 'Acme.Billing', 'Acme.Billing.csproj'), path.join('/w', 'tests', 'Acme.Billing.Tests', 'Acme.Billing.Tests.csproj'), path.join('/w', 'App.csproj')]).sort()).toEqual(['Acme', 'Acme.Billing', 'Acme.Billing.Tests', 'Billing'].sort());
   });
 });

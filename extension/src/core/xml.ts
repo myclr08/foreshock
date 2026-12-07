@@ -1,4 +1,4 @@
-/** A minimal, non-validating XML reader/writer for coverage reports (no DTDs, no external entities). */
+/** A minimal, non-validating XML reader for coverage reports (no DTDs, no external entities). */
 
 export interface XmlElement {
   name: string;
@@ -20,14 +20,6 @@ export function decodeEntities(text: string): string {
     }
     return ENTITIES[body] ?? whole;
   });
-}
-
-export function escapeAttribute(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
-export function escapeText(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /** Parses a document and returns its root element. Whitespace-only text is dropped. */
@@ -124,34 +116,4 @@ export function firstChild(element: XmlElement, name: string): XmlElement | unde
 export function textOf(element: XmlElement | undefined): string {
   if (!element) return '';
   return element.children.map((c) => (typeof c === 'string' ? c : textOf(c))).join('');
-}
-
-export function element(name: string, attributes: Record<string, string | number> = {}, children: XmlNode[] = []): XmlElement {
-  return { name, attributes: new Map(Object.entries(attributes).map(([k, v]) => [k, String(v)])), children };
-}
-
-export function serializeXml(root: XmlElement): string {
-  const out: string[] = ['<?xml version="1.0" encoding="utf-8"?>\n'];
-  const write = (el: XmlElement, indent: string): void => {
-    const attrs = [...el.attributes].map(([k, v]) => ` ${k}="${escapeAttribute(v)}"`).join('');
-    if (el.children.length === 0) {
-      out.push(`${indent}<${el.name}${attrs} />\n`);
-      return;
-    }
-    if (el.children.every((c) => typeof c === 'string')) {
-      out.push(`${indent}<${el.name}${attrs}>${escapeText(el.children.join(''))}</${el.name}>\n`);
-      return;
-    }
-    out.push(`${indent}<${el.name}${attrs}>\n`);
-    for (const child of el.children) {
-      if (typeof child === 'string') {
-        out.push(`${indent}  ${escapeText(child)}\n`);
-      } else {
-        write(child, indent + '  ');
-      }
-    }
-    out.push(`${indent}</${el.name}>\n`);
-  };
-  write(root, '');
-  return out.join('');
 }
